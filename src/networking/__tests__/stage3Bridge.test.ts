@@ -16,7 +16,6 @@ import {
   generateSharedInviteCode,
   prepareReplacementDeviceCandidate,
   validateSharedInviteCode,
-  INVITE_SYMBOL_CHARS,
 } from '../../crypto/cryptoUtils.ts';
 import {
   ChitchatterFamilyBridge,
@@ -790,39 +789,194 @@ describe('Stage 3 Part A — Chitchatter Web Bridge, Identity Binding, Onboardin
     await alice.destroy();
   }, 20_000);
 
-  it('preserves case sensitivity, validates all 10 symbols, rejects invalid chars without stripping, and does not open legacy BroadcastChannel on import', () => {
+  it('auto-uppercases typed/pasted A-Z letters, formats 5 blocks of 4, rejects invalid chars without stripping, and rotates legacy stored codes on init', async () => {
     const codes = new Set<string>();
     for (let i = 0; i < 20; i++) {
       const code = generateSharedInviteCode();
       expect(validateSharedInviteCode(code)).toBe(true);
-      expect(code).not.toBe('K7#m-Q2v!-R@9t-L4$x');
+      expect(code).toMatch(/^[A-Z]{4}(?:-[A-Z]{4}){4}$/);
       codes.add(code);
     }
     expect(codes.size).toBe(20);
 
-    // Every single approved symbol in !@#$%^&*+? passes validation
-    for (const sym of INVITE_SYMBOL_CHARS) {
-      expect(
-        validateSharedInviteCode(`Ab1${sym}-Cd2${sym}-Ef3${sym}-Gh4${sym}`)
-      ).toBe(true);
-    }
-
-    // Auto-formatting un-hyphenated 16-char code preserves case
-    expect(formatInviteInputWithStage2Rules('K7#mQ2v!R@9tL4$x')).toBe(
-      'K7#m-Q2v!-R@9t-L4$x'
+    // Auto-uppercases typed/pasted lowercase letters and groups into 5 blocks of 4
+    expect(formatInviteInputWithStage2Rules('abcdefghijklmnopqrst')).toBe(
+      'ABCD-EFGH-IJKL-MNOP-QRST'
     );
-    // Case sensitivity check: flipping case breaks exact string identity
-    expect(formatInviteInputWithStage2Rules('k7#mq2v!r@9tl4$x')).toBe(
-      'k7#m-q2v!-r@9t-l4$x'
+    expect(formatInviteInputWithStage2Rules('AbCdEfGhIjKlMnOpQrSt')).toBe(
+      'ABCD-EFGH-IJKL-MNOP-QRST'
+    );
+    expect(formatInviteInputWithStage2Rules('abcd-efghi')).toBe(
+      'ABCD-EFGH-I'
     );
 
-    // Invalid characters are NEVER stripped/repaired into a valid-looking code
-    const withSpace = formatInviteInputWithStage2Rules('K7#m Q2v! R@9t L4$x');
-    expect(withSpace).toBe('K7#m Q2v! R@9t L4$x');
+    // Rejects legacy 16-char codes, digits, spaces, and symbols without stripping them into valid codes
+    expect(validateSharedInviteCode('K7#m-Q2v!-R@9t-L4$x')).toBe(false);
+    const withSpace = formatInviteInputWithStage2Rules('abcd efgh ijkl mnop qrst');
+    expect(withSpace).toBe('ABCD EFGH IJKL MNOP QRST');
     expect(validateSharedInviteCode(withSpace)).toBe(false);
 
-    const withEquals = formatInviteInputWithStage2Rules('K7#m-Q2v!-R@9t-L4$=');
-    expect(withEquals).toBe('K7#m-Q2v!-R@9t-L4$=');
-    expect(validateSharedInviteCode(withEquals)).toBe(false);
+    const withDigit = formatInviteInputWithStage2Rules('ABCD-EFGH-IJKL-MNOP-QRS1');
+    expect(withDigit).toBe('ABCD-EFGH-IJKL-MNOP-QRS1');
+    expect(validateSharedInviteCode(withDigit)).toBe(false);
+
+    const withSymbol = formatInviteInputWithStage2Rules('ABCD-EFGH-IJKL-MNOP-QR$T');
+    expect(withSymbol).toBe('ABCD-EFGH-IJKL-MNOP-QR$T');
+    expect(validateSharedInviteCode(withSymbol)).toBe(false);
+
+    // Legacy stored invite code in identity & activeFamily rotates automatically on init
+    const hub = new InMemoryRoomHub();
+    const storage = new StorageManager({ idbFactory: makeIdb() });
+    await storage.init();
+
+    const baseId = await createNewIdentity('Clara', 'Miller');
+    const legacyId: UserIdentity = {
+      ...baseId,
+      inviteCode: 'K7#m-Q2v!-R@9t-L4$x',
+    };
+    const savedIdentities: UserIdentity[] = [];
+
+    const bridgeSeed = new ChitchatterFamilyBridge({
+      storageManager: storage,
+      transportFactory: hub.createFactory('clara-seed'),
+      disableFileTransfer: true,
+    });
+    await bridgeSeed.init(baseId);
+    const existingFam = (await storage.getActiveFamilyConfig())!;
+    await storage.saveFamilyConfig({
+      ...existingFam,
+      inviteCode: 'K7#m-Q2v!-R@9t-L4$x',
+    });
+    await bridgeSeed.destroy();
+
+    const bridge = new ChitchatterFamilyBridge({
+      storageManager: storage,
+      transportFactory: hub.createFactory('clara-upgrade'),
+      disableFileTransfer: true,
+      saveIdentityFn: (id) => savedIdentities.push(id),
+    });
+    await bridge.init(legacyId);
+
+    const activeFam = bridge.getActiveFamily()!;
+    expect(validateSharedInviteCode(activeFam.inviteCode)).toBe(true);
+    expect(activeFam.inviteCode).not.toBe('K7#m-Q2v!-R@9t-L4$x');
+    expect(savedIdentities.at(-1)?.inviteCode).toBe(activeFam.inviteCode);
+    await bridge.destroy();
   });
+
+  it('syncs profile picture and name once per update, ACKs to prevent resend across reconnects, and never embeds avatars in chat messages', async () => {
+    const hub = new InMemoryRoomHub();
+    const aliceStorage = new StorageManager({ idbFactory: makeIdb() });
+    const bobIdb = makeIdb();
+    const bobStorage = new StorageManager({ idbFactory: bobIdb });
+
+    const aliceIdentity = await createNewIdentity('Alice', 'Miller');
+    const bobIdentity = await createNewIdentity('Bob', 'Miller');
+
+    let aliceSentProfileFrames = 0;
+    const wirePayloads: unknown[] = [];
+
+    const makeCountingFactory = (prefix: string, countProfileSends: boolean) => {
+      const inner = hub.createFactory(prefix);
+      return (config: RoomConfig, roomId: string) => {
+        const transport = inner(config, roomId);
+        const origMakeAction = transport.makeAction.bind(transport);
+        transport.makeAction = ((
+          peerAction: Parameters<typeof origMakeAction>[0],
+          namespace: Parameters<typeof origMakeAction>[1]
+        ) => {
+          const [send, ...rest] = origMakeAction(peerAction, namespace);
+          const wrappedSend = (async (data: unknown, targetPeers?: unknown) => {
+            wirePayloads.push({ peerAction, namespace, data });
+            if (countProfileSends && String(peerAction) === 'fc_prof') {
+              const wire = data as { type?: string };
+              if (wire?.type === 'profile_update') {
+                aliceSentProfileFrames += 1;
+              }
+            }
+            return send(data as never, targetPeers as never);
+          }) as typeof send;
+          return [wrappedSend, ...rest] as ReturnType<typeof origMakeAction>;
+        }) as typeof transport.makeAction;
+        return transport;
+      };
+    };
+
+    const alice = new ChitchatterFamilyBridge({
+      storageManager: aliceStorage,
+      transportFactory: makeCountingFactory('alice-prof', true),
+      disableFileTransfer: true,
+    });
+    await alice.init(aliceIdentity);
+
+    let bob = new ChitchatterFamilyBridge({
+      storageManager: bobStorage,
+      transportFactory: makeCountingFactory('bob-prof', false),
+      disableFileTransfer: true,
+      autoListenInvite: false,
+      onboardingTimeoutMs: 6_000,
+    });
+    await bob.init(bobIdentity);
+
+    await bob.joinFamilyByInviteCode(aliceIdentity.inviteCode);
+
+    const avatar1 = 'data:image/jpeg;base64,AAAA1111';
+    const updatedAlice = await alice.updateOwnProfile({ avatarDataUrl: avatar1 });
+    expect(updatedAlice.avatarDataUrl).toBe(avatar1);
+
+    await vi.waitFor(async () => {
+      const aliceContactOnBob = bob
+        .getMembers()
+        .find((m) => m.memberId === aliceIdentity.memberId);
+      expect(aliceContactOnBob?.avatarDataUrl).toBe(avatar1);
+    });
+    expect(aliceSentProfileFrames).toBe(1);
+
+    // Sending direct and group messages must never attach avatarDataUrl
+    wirePayloads.length = 0;
+    await alice.sendGroupMessage('global', 'Hello group without avatar');
+    await alice.sendDirectMessage(bobIdentity.memberId!, 'Hello Bob without avatar');
+    const serializedPayloads = JSON.stringify(wirePayloads);
+    expect(serializedPayloads).not.toContain(avatar1);
+    expect(aliceSentProfileFrames).toBe(1);
+
+    // Reconnecting Bob must NOT cause Alice to resend the already-ACKed avatar
+    await bob.destroy();
+    const bobStorage2 = new StorageManager({ idbFactory: bobIdb });
+    const latestBobId = { ...bobIdentity, familyId: bob.getActiveFamily()!.familyId };
+    bob = new ChitchatterFamilyBridge({
+      storageManager: bobStorage2,
+      transportFactory: makeCountingFactory('bob-prof-2', false),
+      disableFileTransfer: true,
+      autoListenInvite: false,
+      onboardingTimeoutMs: 6_000,
+    });
+    await bob.init(latestBobId);
+
+    await vi.waitFor(() => {
+      expect(alice.getPresence(bobIdentity.memberId!)).toBe('online');
+    });
+    // Give peer binding finalization a tick to settle
+    await new Promise((r) => setTimeout(r, 150));
+    expect(aliceSentProfileFrames).toBe(1);
+
+    // Updating Alice's picture/name sends the new profile update exactly once more
+    const avatar2 = 'data:image/jpeg;base64,BBBB2222';
+    await alice.updateOwnProfile({
+      firstName: 'Alicia',
+      avatarDataUrl: avatar2,
+    });
+
+    await vi.waitFor(() => {
+      const aliceContactOnBob = bob
+        .getMembers()
+        .find((m) => m.memberId === aliceIdentity.memberId);
+      expect(aliceContactOnBob?.avatarDataUrl).toBe(avatar2);
+      expect(aliceContactOnBob?.firstName).toBe('Alicia');
+    });
+    expect(aliceSentProfileFrames).toBe(2);
+
+    await bob.destroy();
+    await alice.destroy();
+  }, 20_000);
 });

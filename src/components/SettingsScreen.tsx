@@ -3,116 +3,276 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
-  MessageSquare,
-  Phone,
-  Video,
-  UserPlus,
-  MoreVertical,
-  VolumeX,
-  Volume2,
-  UserX,
-  Ban,
-  Palette,
-  ShieldCheck,
-  Copy,
+  ArrowLeft,
+  Bell,
+  Camera,
   Check,
-  QrCode,
-  Users,
-  Radio,
-  ArrowRight,
-  Sparkles,
+  Download,
+  FolderOpen,
+  Lock,
+  Palette,
+  Phone,
+  Smartphone,
+  Trash2,
+  Upload,
+  User,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
-import { UserIdentity, FamilyMember } from '../types.ts';
-import { FamilyDinnerIllustration } from './Illustrations.tsx';
+import { EarthyTheme, UserIdentity } from '../types.ts';
+import { Avatar } from './Avatar.tsx';
+import { resizeAvatarFileToDataUrl } from '../utils/avatarUtils.ts';
 import { notificationManager } from './NotificationContainer.tsx';
 import { chitchatterFamilyBridge as connectionManager } from '../networking/chitchatterFamilyBridge.ts';
-import { isDevMode, setDevMode } from '../crypto/cryptoUtils.ts';
+import { storageManager } from '../storage/indexedDB.ts';
+import { isValidMigrationPasscode } from '../crypto/cryptoUtils.ts';
+import {
+  AudioSettings,
+  getAudioSettings,
+  subscribeAudioSettings,
+  triggerVibrateToggleConfirmation,
+  updateAudioSettings,
+} from '../services/audioSettings.ts';
 
 interface SettingsScreenProps {
   myIdentity: UserIdentity;
-  familyMembers: FamilyMember[];
-  onOpenGroupChat: () => void;
-  onOpenPrivateChat: (peer: FamilyMember) => void;
-  onOpenAddMember: () => void;
-  onOpenThemeModal: () => void;
-  onSwitchIdentity: () => void;
-  onStartCall: (peer: FamilyMember, type: 'voice' | 'video') => void;
+  currentTheme: EarthyTheme;
+  onSelectTheme: (theme: EarthyTheme) => void;
+  onIdentityUpdated: (identity: UserIdentity) => void;
+  onMigrationImported?: () => Promise<void> | void;
+  onBack: () => void;
 }
+
+const THEMES: { id: EarthyTheme; name: string; bg: string; text: string; border: string }[] = [
+  { id: 'theme-earthy-1', name: '1. Lime', bg: '#ecebe9', text: '#202020', border: 'rgba(155,155,153,0.4)' },
+  { id: 'theme-earthy-2', name: '2. Granite', bg: '#9b9b99', text: '#151515', border: 'rgba(245,245,245,0.4)' },
+  { id: 'theme-earthy-3', name: '3. Sand Stone', bg: '#7f7963', text: '#ffffff', border: 'rgba(255,255,255,0.4)' },
+  { id: 'theme-earthy-4', name: '4. Clay', bg: '#655d50', text: '#ffffff', border: 'rgba(255,255,255,0.3)' },
+  { id: 'theme-earthy-5', name: '5. Earth', bg: '#393323', text: '#ffffff', border: 'rgba(255,255,255,0.25)' },
+  { id: 'theme-earthy-6', name: '6. Coal', bg: '#000000', text: '#ffffff', border: 'rgba(255,255,255,0.4)' },
+];
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   myIdentity,
-  familyMembers,
-  onOpenGroupChat,
-  onOpenPrivateChat,
-  onOpenAddMember,
-  onOpenThemeModal,
-  onSwitchIdentity,
-  onStartCall,
+  currentTheme,
+  onSelectTheme,
+  onIdentityUpdated,
+  onMigrationImported,
+  onBack,
 }) => {
-  // Retain testing controls in source, but hide them from the UI.
-  const showTestingControls = false;
-  const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
-  const [copiedCode, setCopiedCode] = useState(false);
-  const [showNetworkInfo, setShowNetworkInfo] = useState(false);
-  const [, setRefreshTick] = useState(0);
+  const [firstName, setFirstName] = useState(myIdentity.firstName);
+  const [lastName, setLastName] = useState(myIdentity.lastName);
+  const [isUpdatingPhoto, setIsUpdatingPhoto] = useState(false);
+  const [isSavingName, setIsSavingName] = useState(false);
+  const [audioSettings, setAudioSettings] = useState<AudioSettings>(() => getAudioSettings());
 
-  // Subscribe to real-time Level 1, 2, 3 connection and alert state updates
-  React.useEffect(() => {
-    const handleUpdate = () => {
-      setRefreshTick((t) => t + 1);
-    };
+  // App Migration Export state (single 6-digit numeric passcode, no confirmation)
+  const [exportPasscode, setExportPasscode] = useState('');
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
 
-    connectionManager.addEventListener('presence_change', handleUpdate);
-    connectionManager.addEventListener('unread_change', handleUpdate);
-    connectionManager.addEventListener('app_power_state_change', handleUpdate);
-    connectionManager.addEventListener('group_state_change', handleUpdate);
-    connectionManager.addEventListener('connection_state_change', handleUpdate);
+  // App Migration Import state (file selection -> 6-digit passcode -> import button)
+  const [importFileName, setImportFileName] = useState('');
+  const [importArchiveJson, setImportArchiveJson] = useState('');
+  const [importPasscode, setImportPasscode] = useState('');
+  const [importError, setImportError] = useState<string | null>(null);
+  const [isImporting, setIsImporting] = useState(false);
 
-    return () => {
-      connectionManager.removeEventListener('presence_change', handleUpdate);
-      connectionManager.removeEventListener('unread_change', handleUpdate);
-      connectionManager.removeEventListener('app_power_state_change', handleUpdate);
-      connectionManager.removeEventListener('group_state_change', handleUpdate);
-      connectionManager.removeEventListener('connection_state_change', handleUpdate);
-    };
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const migrationFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setFirstName(myIdentity.firstName);
+    setLastName(myIdentity.lastName);
+  }, [myIdentity.firstName, myIdentity.lastName]);
+
+  useEffect(() => {
+    return subscribeAudioSettings((next) => {
+      setAudioSettings(next);
+    });
   }, []);
 
-  const totalUnread = connectionManager.getTotalUnreadCount();
-  const appPowerState = connectionManager.getAppPowerState();
-  const groupOnlineCount = connectionManager.getGroupOnlinePeerCount();
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || isUpdatingPhoto) return;
 
-  const handleCopyInviteCode = async () => {
+    setIsUpdatingPhoto(true);
     try {
-      await navigator.clipboard.writeText(myIdentity.inviteCode);
-      setCopiedCode(true);
-      notificationManager.show('Invite code copied to clipboard!', 'success');
-      setTimeout(() => setCopiedCode(false), 2000);
-    } catch {
-      notificationManager.show(`Invite code: ${myIdentity.inviteCode}`, 'info');
+      const avatarDataUrl = await resizeAvatarFileToDataUrl(file, 160, 0.82);
+      const updated = await connectionManager.updateOwnProfile({ avatarDataUrl });
+      onIdentityUpdated(updated);
+      notificationManager.show('Profile picture updated and shared with contacts!', 'success');
+    } catch (err) {
+      notificationManager.show(
+        err instanceof Error ? err.message : 'Failed to update profile picture',
+        'error'
+      );
+    } finally {
+      setIsUpdatingPhoto(false);
     }
   };
 
-  const handleToggleDevMode = () => {
-    const current = isDevMode();
-    setDevMode(!current);
-    notificationManager.show(
-      !current
-        ? 'Dev Mode enabled: Tab-isolated identity for multi-tab testing!'
-        : 'Normal Mode enabled: Shared identity',
-      'info'
-    );
-    setTimeout(() => {
-      window.location.reload();
-    }, 400);
+  const handleRemovePhoto = async () => {
+    if (isUpdatingPhoto || !myIdentity.avatarDataUrl) return;
+    setIsUpdatingPhoto(true);
+    try {
+      const updated = await connectionManager.updateOwnProfile({ avatarDataUrl: null });
+      onIdentityUpdated(updated);
+      notificationManager.show('Profile picture removed', 'info');
+    } catch (err) {
+      notificationManager.show(
+        err instanceof Error ? err.message : 'Failed to remove profile picture',
+        'error'
+      );
+    } finally {
+      setIsUpdatingPhoto(false);
+    }
   };
 
-  // Filter out self using canonical memberId / identityHash matching
-  const activeMembers = familyMembers.filter(
-    (m) => !connectionManager.isSelfId(m.memberId || m.identityHash)
-  );
+  const handleSaveName = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanFirst = firstName.trim();
+    const cleanLast = lastName.trim();
+    if (!cleanFirst || !cleanLast || isSavingName) return;
+
+    setIsSavingName(true);
+    try {
+      const updated = await connectionManager.updateOwnProfile({
+        firstName: cleanFirst,
+        lastName: cleanLast,
+      });
+      onIdentityUpdated(updated);
+      notificationManager.show('Profile name updated!', 'success');
+    } catch (err) {
+      notificationManager.show(
+        err instanceof Error ? err.message : 'Failed to update name',
+        'error'
+      );
+    } finally {
+      setIsSavingName(false);
+    }
+  };
+
+  const handleToggleVibrateOnly = () => {
+    const nextValue = !audioSettings.vibrateOnly;
+    const updated = updateAudioSettings({ vibrateOnly: nextValue });
+    setAudioSettings(updated);
+    if (nextValue) {
+      triggerVibrateToggleConfirmation();
+    }
+  };
+
+  const sanitizeSixDigitInput = (value: string): string => {
+    return value.replace(/\D/g, '').slice(0, 6);
+  };
+
+  const handleExportMigration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setExportError(null);
+
+    if (!isValidMigrationPasscode(exportPasscode)) {
+      setExportError('Enter a 6-digit numeric passcode.');
+      return;
+    }
+
+    setIsExporting(true);
+    try {
+      const archiveJson = await storageManager.exportMigrationBundle(
+        exportPasscode,
+        myIdentity
+      );
+      const blob = new Blob([archiveJson], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `family-connection-backup-${dateStamp}.migration.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+      setExportPasscode('');
+      notificationManager.show('Encrypted migration backup downloaded!', 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to export migration backup';
+      setExportError(msg);
+      notificationManager.show(msg, 'error');
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  const handleMigrationFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportError(null);
+    try {
+      const text = await file.text();
+      setImportFileName(file.name);
+      setImportArchiveJson(text);
+    } catch {
+      setImportError('Unable to read selected backup file.');
+    }
+  };
+
+  const handleImportMigration = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setImportError(null);
+
+    if (!importArchiveJson) {
+      setImportError('Choose a .migration.json backup file first.');
+      return;
+    }
+    if (!isValidMigrationPasscode(importPasscode)) {
+      setImportError('Enter the 6-digit numeric passcode.');
+      return;
+    }
+
+    setIsImporting(true);
+    try {
+      const result = await storageManager.importMigrationBundle(
+        importPasscode,
+        importArchiveJson,
+        'replace_device'
+      );
+      await onMigrationImported?.();
+      setImportPasscode('');
+      setImportArchiveJson('');
+      setImportFileName('');
+
+      if (result.quarantinedSnapshotCount > 0) {
+        notificationManager.show(
+          `Backup imported (${result.importedMessages} messages, ${result.importedHistoricalContacts} backup contacts). ${result.quarantinedSnapshotCount} conflicting snapshot(s) quarantined.`,
+          'info'
+        );
+      } else {
+        notificationManager.show(
+          `Backup restored (${result.importedMessages} messages, ${result.importedHistoricalContacts} backup contacts)!`,
+          'success'
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to import migration backup';
+      setImportError(msg);
+      notificationManager.show(msg, 'error');
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  const nameChanged =
+    firstName.trim() !== myIdentity.firstName || lastName.trim() !== myIdentity.lastName;
+
+  const sliderTrackStyle = (percent: number): React.CSSProperties => ({
+    background: `linear-gradient(to right, var(--bubble-me-bg) 0%, var(--bubble-me-bg) ${percent}%, rgba(var(--text-color), 0.2) ${percent}%, rgba(var(--text-color), 0.2) 100%)`,
+    borderRadius: '9999px',
+    height: '8px',
+  });
 
   return (
     <div
@@ -121,423 +281,436 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
     >
       {/* Top Header */}
       <header
-        className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center p-4 border-b border-white/15 sticky top-0 z-20 backdrop-blur-md"
+        className="flex items-center justify-between p-4 border-b border-white/15 sticky top-0 z-20 backdrop-blur-md"
         style={{ backgroundColor: 'rgba(var(--bg-color), 0.85)' }}
       >
-        <div className="flex items-center gap-2">
-          <div className="w-3 h-3 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.7)]" />
-          <span className="text-xs font-bold tracking-wider uppercase opacity-80">
-            P2P Mesh
-          </span>
-        </div>
-
-        <div className="flex items-center gap-2">
-          <h1 className="font-bold text-2xl font-display tracking-tight text-center">
-            Family Connection
-          </h1>
-          {totalUnread > 0 && (
-            <span
-              className="bg-red-500 text-white text-[11px] font-black rounded-full min-w-5 h-5 px-1.5 flex items-center justify-center border-2 border-black/40 shadow-lg animate-pulse"
-              title={`${totalUnread} unread messages`}
-            >
-              {totalUnread}
-            </span>
-          )}
-        </div>
-
-        {/* Dev Mode Identity Switcher Button */}
-        {showTestingControls && (
         <button
-          onClick={onSwitchIdentity}
-          className="text-xs font-bold px-3 py-1.5 rounded-full border border-white/20 hover:bg-white/10 transition-colors flex items-center gap-1.5"
-          title="Switch profile or test multi-tab peer"
+          onClick={onBack}
+          className="p-2 rounded-full hover:bg-white/10 transition-colors min-h-[44px] min-w-[44px] flex items-center justify-center"
+          aria-label="Back to Home Screen"
         >
-          <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-          <span>Switch</span>
+          <ArrowLeft className="w-6 h-6" />
         </button>
-        )}
+
+        <h1 className="font-bold text-2xl font-display tracking-tight">Settings</h1>
+
+        <div className="w-11" />
       </header>
 
-      <div className="max-w-md mx-auto px-4 pt-4 space-y-6">
-        {/* User Profile Card (Level 1 Background Idle/Active State) */}
-        <div className="bg-black/20 rounded-3xl p-5 border-2 border-white/15 shadow-xl flex items-center gap-4">
-          <div
-            className="w-16 h-16 rounded-full flex items-center justify-center text-3xl font-bold font-display shadow-inner shrink-0 border-2 border-white/30"
-            style={{
-              backgroundColor: 'var(--bubble-me-bg)',
-              color: 'var(--bubble-me-text)',
-            }}
-          >
-            {myIdentity.firstName.substring(0, 1).toUpperCase()}
-          </div>
-
-          <div className="flex-1 min-w-0">
-            <h2 className="text-xl font-bold truncate">
-              {myIdentity.firstName} {myIdentity.lastName}
-            </h2>
-            <p className="text-[10px] font-bold uppercase tracking-wider opacity-60 mt-0.5">
-              Your Invite Code
-            </p>
-            <div className="flex items-center gap-2 mt-1">
-              <span className="font-mono text-xs font-bold bg-black/30 px-2.5 py-1 rounded-lg border border-white/10 tracking-wider">
-                {myIdentity.inviteCode}
-              </span>
-              <button
-                onClick={handleCopyInviteCode}
-                className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 transition-colors shrink-0"
-                title="Copy Invite Code"
-              >
-                {copiedCode ? (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
-
-          <div className="flex flex-col items-center">
-            <span
-              className={`w-2.5 h-2.5 rounded-full ${
-                appPowerState === 'ONLINE'
-                  ? 'bg-emerald-400 animate-pulse'
-                  : appPowerState === 'IDLE'
-                  ? 'bg-amber-400 animate-pulse'
-                  : 'bg-sky-400'
-              }`}
-            />
-            <span
-              className={`text-[8px] font-bold mt-1 uppercase tracking-tighter ${
-                appPowerState === 'ONLINE'
-                  ? 'text-emerald-400'
-                  : appPowerState === 'IDLE'
-                  ? 'text-amber-300'
-                  : 'text-sky-300'
-              }`}
-            >
-              {appPowerState === 'ONLINE'
-                ? 'Active'
-                : appPowerState === 'IDLE'
-                ? 'Idle'
-                : 'Background'}
-            </span>
-          </div>
-        </div>
-
-        {/* Enter Family Chat Hero Card (Level 2 Group Meeting State) */}
-        <motion.div
-          whileHover={{ scale: 1.01 }}
-          whileTap={{ scale: 0.98 }}
-          onClick={onOpenGroupChat}
-          className="cursor-pointer rounded-3xl overflow-hidden border-2 border-white/20 shadow-2xl bg-black/25 transition-transform"
-        >
-          <FamilyDinnerIllustration className="w-full h-44 object-cover" />
-        </motion.div>
-
-        {/* Family Members Section (Level 1 Peer Presence & Level 3 Private Channel State) */}
-        <section className="space-y-3">
-          <div className="flex items-center justify-between px-1">
-            <h2 className="text-xs font-bold uppercase tracking-widest opacity-80">
-              Family Members ({activeMembers.length})
-            </h2>
-            <span className="text-[11px] opacity-60">End-to-End Encrypted</span>
-          </div>
-
-          <div className="bg-black/20 rounded-3xl shadow-lg border-2 border-white/15 overflow-visible">
-            {activeMembers.length === 0 ? (
-              <div className="p-8 text-center space-y-3">
-                <Users className="w-12 h-12 mx-auto opacity-30" />
-                <p className="text-sm opacity-60">No family members added yet.</p>
-                <button
-                  onClick={onOpenAddMember}
-                  className="btn-uniform px-5 py-2.5 rounded-full text-sm font-bold gap-2"
-                >
-                  <UserPlus className="w-4 h-4" />
-                  Add First Member
-                </button>
-              </div>
-            ) : (
-              <ul className="divide-y divide-white/15">
-                {activeMembers.map((member) => {
-                  const contactId = member.memberId || member.identityHash;
-                  const presence = connectionManager.getPresence(contactId);
-                  const isOnline = presence === 'online';
-                  const isAway = presence === 'away';
-                  const privateState = connectionManager.getPrivateChannelState(contactId);
-                  const unread = connectionManager.getUnreadCount(contactId);
-                  const isMuted = connectionManager.isMuted(contactId);
-
-                  return (
-                    <li
-                      key={contactId}
-                      className="flex items-center justify-between p-4 hover:bg-white/5 transition-colors"
-                    >
-                      {/* Member Info */}
-                      <div
-                        onClick={() => onOpenPrivateChat(member)}
-                        className="flex items-center gap-3.5 flex-1 min-w-0 cursor-pointer"
-                      >
-                        <div className="relative shrink-0">
-                          <div className="w-12 h-12 rounded-full flex items-center justify-center font-bold text-lg font-display bg-white/15 border-2 border-white/30 shadow-md">
-                            {member.firstName.substring(0, 1).toUpperCase()}
-                          </div>
-                          <span
-                            className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-black/40 ${
-                              isOnline
-                                ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]'
-                                : isAway
-                                ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)]'
-                                : 'bg-stone-500'
-                            }`}
-                          />
-                          {unread > 0 && (
-                            <span className="absolute -top-1 -left-1 bg-red-500 text-white text-[10px] font-black rounded-full min-w-5 h-5 px-1 flex items-center justify-center border-2 border-black/40 shadow-lg animate-bounce">
-                              {unread}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="min-w-0">
-                          <p className="font-bold text-base truncate">
-                            {member.firstName} {member.lastName}
-                          </p>
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`text-xs font-semibold ${
-                                isOnline
-                                  ? 'text-emerald-400'
-                                  : isAway
-                                  ? 'text-amber-300'
-                                  : 'opacity-60'
-                              }`}
-                            >
-                              {isOnline ? 'Online' : isAway ? 'Away (Idle)' : 'Offline'}
-                            </span>
-
-                            {privateState === 'CONNECTED' && (
-                              <span className="text-[10px] bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded-full font-bold">
-                                1:1 Direct
-                              </span>
-                            )}
-                            {privateState === 'CONNECTING' && (
-                              <span className="text-[10px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded-full font-bold">
-                                Connecting
-                              </span>
-                            )}
-
-                            {isMuted && (
-                              <span className="text-[10px] opacity-60 flex items-center gap-0.5">
-                                <VolumeX className="w-3 h-3" /> Muted
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Action Buttons */}
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {/* 1:1 Chat with Unread Badge */}
-                        <div className="relative">
-                          <button
-                            onClick={() => onOpenPrivateChat(member)}
-                            className="w-10 h-10 rounded-full btn-uniform text-inherit"
-                            title="Private Chat"
-                          >
-                            <MessageSquare className="w-4 h-4" />
-                          </button>
-                          {unread > 0 && (
-                            <span className="absolute -top-1 -right-1 bg-red-500 text-white text-[10px] font-black rounded-full min-w-4 h-4 px-1 flex items-center justify-center border border-black/40 shadow pointer-events-none">
-                              {unread}
-                            </span>
-                          )}
-                        </div>
-
-                        {/* Voice Call */}
-                        <button
-                          onClick={() => onStartCall(member, 'voice')}
-                          className="w-10 h-10 rounded-full btn-uniform text-inherit"
-                          title="Voice Call"
-                        >
-                          <Phone className="w-4 h-4" />
-                        </button>
-
-                        {/* Video Call */}
-                        <button
-                          onClick={() => onStartCall(member, 'video')}
-                          className="w-10 h-10 rounded-full btn-uniform text-inherit"
-                          title="Video Call"
-                        >
-                          <Video className="w-4 h-4" />
-                        </button>
-
-                        {/* Dropdown Options */}
-                        <div className="relative">
-                          <button
-                            onClick={() =>
-                              setMenuOpenId(menuOpenId === member.identityHash ? null : member.identityHash)
-                            }
-                            className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-white/10 opacity-70 hover:opacity-100 transition-opacity"
-                          >
-                            <MoreVertical className="w-4 h-4" />
-                          </button>
-
-                          {menuOpenId === member.identityHash && (
-                            <div className="absolute right-0 top-11 bg-stone-900 text-stone-100 rounded-2xl shadow-2xl border border-stone-700 w-44 overflow-hidden z-30 py-1">
-                              <button
-                                onClick={() => {
-                                  connectionManager.muteMember(member.identityHash);
-                                  setMenuOpenId(null);
-                                  notificationManager.show(
-                                    isMuted ? 'Unmuted member' : 'Muted member',
-                                    'info'
-                                  );
-                                }}
-                                className="w-full px-4 py-2.5 text-left text-sm flex items-center gap-2 hover:bg-stone-800"
-                              >
-                                {isMuted ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-                                {isMuted ? 'Unmute' : 'Mute'}
-                              </button>
-
-                              <button
-                                onClick={() => {
-                                  if (confirm(`Remove ${member.firstName} from family registry?`)) {
-                                    connectionManager.removeMember(member.identityHash);
-                                    setMenuOpenId(null);
-                                    notificationManager.show('Member removed', 'info');
-                                  }
-                                }}
-                                className="w-full px-4 py-2.5 text-left text-sm flex items-center gap-2 text-red-400 hover:bg-stone-800"
-                              >
-                                <UserX className="w-4 h-4" />
-                                Remove
-                              </button>
-
-                              <button
-                                onClick={() => {
-                                  if (confirm(`Block ${member.firstName}?`)) {
-                                    connectionManager.blockMember(member.identityHash);
-                                    setMenuOpenId(null);
-                                    notificationManager.show('Member blocked', 'error');
-                                  }
-                                }}
-                                className="w-full px-4 py-2.5 text-left text-sm flex items-center gap-2 text-red-400 font-semibold hover:bg-stone-800"
-                              >
-                                <Ban className="w-4 h-4" />
-                                Block
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-
-          {/* Add Family Member Button */}
-          <button
-            onClick={onOpenAddMember}
-            className="w-full py-4 rounded-full text-base font-bold shadow-xl transition-all btn-uniform flex items-center justify-center gap-2.5"
-            style={{
-              backgroundColor: 'var(--bubble-me-bg)',
-              color: 'var(--bubble-me-text)',
-            }}
-          >
-            <UserPlus className="w-5 h-5" />
-            ADD FAMILY MEMBER
-          </button>
-        </section>
-
-        {/* Settings / Preferences Menu */}
+      <div className="max-w-md mx-auto px-4 pt-6 space-y-6">
+        {/* Profile Picture & Name Section */}
         <section className="space-y-3">
           <h2 className="text-xs font-bold uppercase tracking-widest opacity-80 px-1">
-            App Settings
+            Your Profile
           </h2>
 
-          <div className="bg-black/20 rounded-3xl shadow-lg border-2 border-white/15 overflow-hidden">
-            <ul className="divide-y divide-white/15">
-              <li
-                onClick={onOpenThemeModal}
-                className="flex items-center justify-between p-4 cursor-pointer hover:bg-white/5 transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <Palette className="w-5 h-5 opacity-80" />
-                  <span className="font-medium text-base">Appearance Themes</span>
-                </div>
-                <span className="text-xs opacity-60">5 Earthy Styles</span>
-              </li>
+          <div className="bg-black/20 coal-card rounded-3xl p-6 border-2 border-white/15 shadow-xl space-y-6">
+            {/* Avatar Picker */}
+            <div className="flex flex-col items-center text-center space-y-4">
+              <div className="relative">
+                <Avatar
+                  name={firstName || myIdentity.firstName}
+                  avatarDataUrl={myIdentity.avatarDataUrl}
+                  className="w-24 h-24 text-4xl border-2 border-white/30"
+                  style={{
+                    backgroundColor: 'var(--bubble-me-bg)',
+                    color: 'var(--bubble-me-text)',
+                  }}
+                  alt={`${myIdentity.firstName} ${myIdentity.lastName}`}
+                />
+              </div>
 
-              <li
-                onClick={() => setShowNetworkInfo(!showNetworkInfo)}
-                className="flex items-center justify-between p-4 cursor-pointer hover:bg-white/5 transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <ShieldCheck className="w-5 h-5 opacity-80" />
-                  <span className="font-medium text-base">P2P Network & Privacy</span>
-                </div>
-                <span className="text-xs opacity-60">
-                  {showNetworkInfo ? 'Hide' : 'Inspect'}
-                </span>
-              </li>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                onChange={handleFileChange}
+                className="hidden"
+              />
 
-              {showTestingControls && (
-              <li
-                onClick={handleToggleDevMode}
-                className="flex items-center justify-between p-4 cursor-pointer hover:bg-white/5 transition-colors"
-              >
-                <div className="flex items-center gap-3">
-                  <Radio className="w-5 h-5 opacity-80" />
-                  <span className="font-medium text-base">Multi-Tab Simulation Mode</span>
-                </div>
-                <span
-                  className={`text-xs font-bold px-2 py-0.5 rounded-full ${
-                    isDevMode()
-                      ? 'bg-emerald-500/30 text-emerald-300 border border-emerald-500/40'
-                      : 'bg-white/10 opacity-60'
-                  }`}
+              <div className="flex flex-wrap items-center justify-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={isUpdatingPhoto}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-4 py-2.5 rounded-full text-sm font-bold btn-uniform gap-2 min-h-[44px]"
+                  style={{
+                    backgroundColor: 'var(--bubble-me-bg)',
+                    color: 'var(--bubble-me-text)',
+                  }}
                 >
-                  {isDevMode() ? 'ON' : 'OFF'}
-                </span>
-              </li>
-              )}
-            </ul>
+                  <Camera className="w-4 h-4" />
+                  {isUpdatingPhoto
+                    ? 'Saving...'
+                    : myIdentity.avatarDataUrl
+                    ? 'Change Picture'
+                    : 'Choose Picture'}
+                </button>
+
+                {myIdentity.avatarDataUrl && (
+                  <button
+                    type="button"
+                    disabled={isUpdatingPhoto}
+                    onClick={() => void handleRemovePhoto()}
+                    className="px-4 py-2.5 rounded-full text-sm font-bold btn-uniform gap-2 min-h-[44px]"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    Remove
+                  </button>
+                )}
+              </div>
+
+              <p className="text-xs opacity-65 max-w-xs">
+                Your profile picture is saved locally and shared once with your family contacts when set or updated.
+              </p>
+            </div>
+
+            {/* Name Form */}
+            <form onSubmit={handleSaveName} className="space-y-4 pt-4 border-t border-white/15">
+              <div className="text-left">
+                <label className="text-[11px] font-bold uppercase tracking-wider opacity-60 ml-2 mb-1 block">
+                  First Name
+                </label>
+                <div className="flex items-center bg-black/20 coal-card rounded-2xl border-2 border-white/15 px-4 py-3">
+                  <User className="w-5 h-5 opacity-50 mr-2 shrink-0" />
+                  <input
+                    type="text"
+                    value={firstName}
+                    onChange={(e) => setFirstName(e.target.value)}
+                    placeholder="First name"
+                    className="w-full bg-transparent text-base font-medium placeholder:opacity-40 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="text-left">
+                <label className="text-[11px] font-bold uppercase tracking-wider opacity-60 ml-2 mb-1 block">
+                  Last Name
+                </label>
+                <div className="flex items-center bg-black/20 coal-card rounded-2xl border-2 border-white/15 px-4 py-3">
+                  <User className="w-5 h-5 opacity-50 mr-2 shrink-0" />
+                  <input
+                    type="text"
+                    value={lastName}
+                    onChange={(e) => setLastName(e.target.value)}
+                    placeholder="Last name"
+                    className="w-full bg-transparent text-base font-medium placeholder:opacity-40 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={!firstName.trim() || !lastName.trim() || !nameChanged || isSavingName}
+                className={`w-full py-3.5 rounded-full text-sm font-bold btn-uniform min-h-[44px] ${
+                  !firstName.trim() || !lastName.trim() || !nameChanged || isSavingName
+                    ? 'opacity-40 cursor-not-allowed'
+                    : ''
+                }`}
+                style={{
+                  backgroundColor: 'var(--bubble-me-bg)',
+                  color: 'var(--bubble-me-text)',
+                }}
+              >
+                {isSavingName ? 'Saving Name...' : 'Save Name'}
+              </button>
+            </form>
           </div>
         </section>
 
-        {/* Network & Privacy Diagnostic Panel */}
-        <AnimatePresence>
-          {showNetworkInfo && (
-            <motion.div
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: 'auto' }}
-              exit={{ opacity: 0, height: 0 }}
-              className="bg-black/30 rounded-3xl p-5 border border-white/15 space-y-3 text-xs"
+        {/* Sound & Vibration Section */}
+        <section className="space-y-3">
+          <div className="flex items-center gap-2 px-1">
+            <Volume2 className="w-4 h-4 opacity-80" />
+            <h2 className="text-xs font-bold uppercase tracking-widest opacity-80">
+              Sound &amp; Vibration
+            </h2>
+          </div>
+
+          <div className="bg-black/20 coal-card rounded-3xl p-5 border-2 border-white/15 shadow-xl space-y-5">
+            {/* Vibrate Only Switch Row */}
+            <button
+              type="button"
+              role="switch"
+              aria-checked={audioSettings.vibrateOnly}
+              onClick={handleToggleVibrateOnly}
+              className="w-full min-h-[52px] flex items-center justify-between gap-3 text-left rounded-2xl p-3 bg-black/15 border border-white/10 hover:bg-black/25 transition-colors cursor-pointer"
             >
-              <h3 className="font-bold text-sm">Decentralized P2P Diagnostics</h3>
-              <p className="opacity-80 leading-relaxed">
-                • <strong>Discovery & Signaling:</strong> Chitchatter Trystero WebRTC signaling via BitTorrent WSS trackers (signed Ed25519 PeerSessionBindings).
-              </p>
-              <p className="opacity-80 leading-relaxed">
-                • <strong>Group Mesh:</strong> Chitchatter ChatRoom with authenticated Ed25519 + NaCl secretbox envelopes.
-              </p>
-              <p className="opacity-80 leading-relaxed">
-                • <strong>Private Channels:</strong> Direct WebRTC <code className="bg-black/30 px-1 py-0.5 rounded">RTCPeerConnection</code> with TweetNaCl Curve25519 E2EE, signed delivery ACKs, and target-scoped 1:1 audio/video streaming.
-              </p>
-              <p className="opacity-80 leading-relaxed">
-                • <strong>Migration Backups:</strong> Portable <code className="bg-black/30 px-1 py-0.5 rounded">.migration.json</code> archives use PBKDF2-SHA256 (310,000 iterations) + AES-256-GCM encryption.
-              </p>
-              <p className="opacity-70 leading-relaxed text-[11px]">
-                Local application storage (IndexedDB / localStorage) is not encrypted by the app; browser origin isolation and OS/device configuration controls apply.
-              </p>
-              <div className="pt-2 border-t border-white/10 flex items-center justify-between text-[11px] opacity-70">
-                <span>Local Database: IndexedDB (v3)</span>
-                <span className="text-emerald-400 font-bold">Offline Contacts & Outbox Ready</span>
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-full bg-white/10 flex items-center justify-center shrink-0">
+                  <Smartphone className="w-5 h-5 opacity-90" />
+                </div>
+                <div className="min-w-0">
+                  <p className="font-bold text-base">Vibrate Only</p>
+                  <p className="text-xs opacity-70 leading-snug">
+                    Silences message alerts &amp; call ringtones; answered call audio stays on.
+                  </p>
+                </div>
               </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+
+              <span
+                className={`w-12 h-7 rounded-full p-0.5 transition-colors flex items-center shrink-0 border ${
+                  audioSettings.vibrateOnly
+                    ? 'bg-emerald-500 border-emerald-300/60 justify-end'
+                    : 'bg-white/15 border-white/25 justify-start'
+                }`}
+              >
+                <span className="w-5 h-5 rounded-full bg-white shadow-md block" />
+              </span>
+            </button>
+
+            {/* Notifications Volume Slider */}
+            <div className="space-y-1.5 pt-2 border-t border-white/10">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="slider-notifications-volume"
+                  className="flex items-center gap-2 text-sm font-semibold"
+                >
+                  {audioSettings.vibrateOnly || audioSettings.notificationsVolume === 0 ? (
+                    <VolumeX className="w-4 h-4 opacity-75" />
+                  ) : (
+                    <Bell className="w-4 h-4 opacity-85" />
+                  )}
+                  <span>Notifications</span>
+                </label>
+                <div className="flex items-center gap-2 text-xs font-bold tabular-nums">
+                  {audioSettings.vibrateOnly && (
+                    <span className="opacity-70">Silenced</span>
+                  )}
+                  <span>{audioSettings.notificationsVolume}%</span>
+                </div>
+              </div>
+
+              <div className="relative flex items-center min-h-[44px]">
+                <input
+                  id="slider-notifications-volume"
+                  aria-label="Notifications volume"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={audioSettings.notificationsVolume}
+                  onChange={(e) =>
+                    updateAudioSettings({ notificationsVolume: Number(e.target.value) })
+                  }
+                  style={sliderTrackStyle(audioSettings.notificationsVolume)}
+                  className={`fc-range-slider ${audioSettings.vibrateOnly ? 'opacity-65' : ''}`}
+                />
+              </div>
+              <p className="text-[11px] opacity-65">
+                Controls message chimes and active chat chirps.
+              </p>
+            </div>
+
+            {/* Voice & Video Calls Volume Slider */}
+            <div className="space-y-1.5 pt-2 border-t border-white/10">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="slider-calls-volume"
+                  className="flex items-center gap-2 text-sm font-semibold"
+                >
+                  {audioSettings.callsVolume === 0 ? (
+                    <VolumeX className="w-4 h-4 opacity-75" />
+                  ) : (
+                    <Phone className="w-4 h-4 opacity-85" />
+                  )}
+                  <span>Voice &amp; Video Calls</span>
+                </label>
+                <div className="flex items-center gap-2 text-xs font-bold tabular-nums">
+                  {audioSettings.vibrateOnly && (
+                    <span className="opacity-70">Ring silenced · Audio on</span>
+                  )}
+                  <span>{audioSettings.callsVolume}%</span>
+                </div>
+              </div>
+
+              <div className="relative flex items-center min-h-[44px]">
+                <input
+                  id="slider-calls-volume"
+                  aria-label="Voice and Video Calls volume"
+                  type="range"
+                  min={0}
+                  max={100}
+                  step={1}
+                  value={audioSettings.callsVolume}
+                  onChange={(e) =>
+                    updateAudioSettings({ callsVolume: Number(e.target.value) })
+                  }
+                  style={sliderTrackStyle(audioSettings.callsVolume)}
+                  className="fc-range-slider"
+                />
+              </div>
+              <p className="text-[11px] opacity-65">
+                Controls call ringtones and live voice/video speaker volume.
+              </p>
+            </div>
+          </div>
+        </section>
+
+        {/* Theme Colors Section */}
+        <section className="space-y-3">
+          <div className="flex items-center gap-2 px-1">
+            <Palette className="w-4 h-4 opacity-80" />
+            <h2 className="text-xs font-bold uppercase tracking-widest opacity-80">
+              App Theme Colors
+            </h2>
+          </div>
+
+          <div className="bg-black/20 coal-card rounded-3xl p-5 border-2 border-white/15 shadow-xl space-y-3">
+            {THEMES.map((theme) => {
+              const isSelected = currentTheme === theme.id;
+              return (
+                <button
+                  key={theme.id}
+                  type="button"
+                  onClick={() => onSelectTheme(theme.id)}
+                  className={`w-full py-3.5 px-5 rounded-full font-bold flex items-center justify-between shadow-md transition-all border-2 min-h-[48px] ${
+                    isSelected ? 'ring-2 ring-white/90 ring-offset-2 ring-offset-black/60' : ''
+                  }`}
+                  style={{
+                    backgroundColor: theme.bg,
+                    color: theme.text,
+                    borderColor: theme.border,
+                  }}
+                >
+                  <div className="flex items-center gap-3">
+                    <div
+                      className="w-5 h-5 rounded-full border border-white/30 shadow-inner"
+                      style={{ backgroundColor: theme.bg }}
+                    />
+                    <span className="text-base">{theme.name}</span>
+                  </div>
+                  {isSelected && <Check className="w-5 h-5" />}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* App Migration Backup Section (6-Digit Numeric Passcode) */}
+        <section className="space-y-3">
+          <div className="flex items-center gap-2 px-1">
+            <Lock className="w-4 h-4 opacity-80" />
+            <h2 className="text-xs font-bold uppercase tracking-widest opacity-80">
+              App Migration Backup
+            </h2>
+          </div>
+
+          <div className="bg-black/20 coal-card rounded-3xl p-5 border-2 border-white/15 shadow-xl space-y-6">
+            <p className="text-xs opacity-75 leading-relaxed">
+              Protect and transfer your keys, contacts, and chats as an encrypted{' '}
+              <code className="bg-black/30 px-1 py-0.5 rounded">.migration.json</code> file
+              (PBKDF2-SHA256 + AES-256-GCM).
+            </p>
+
+            {/* Export Encrypted Backup: 6-digit passcode -> Export */}
+            <form onSubmit={handleExportMigration} className="space-y-3 pt-3 border-t border-white/15">
+              <div className="flex items-center gap-2 text-sm font-bold">
+                <Download className="w-4 h-4 opacity-85" />
+                <span>Export Backup</span>
+              </div>
+
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                value={exportPasscode}
+                onChange={(e) => {
+                  setExportPasscode(sanitizeSixDigitInput(e.target.value));
+                  setExportError(null);
+                }}
+                placeholder="6-digit passcode"
+                aria-label="Export 6-digit passcode"
+                autoComplete="off"
+                className="w-full bg-black/20 coal-card rounded-2xl border-2 border-white/15 px-4 py-3 text-base font-mono tracking-[0.35em] text-center placeholder:tracking-normal placeholder:font-publicSans placeholder:text-sm placeholder:opacity-45 focus:outline-none focus:border-white/50 min-h-[48px]"
+              />
+
+              {exportError && (
+                <p className="text-xs text-red-300 font-semibold px-1">{exportError}</p>
+              )}
+
+              <button
+                type="submit"
+                disabled={isExporting || !isValidMigrationPasscode(exportPasscode)}
+                className={`w-full py-3 rounded-full text-sm font-bold btn-uniform gap-2 min-h-[44px] ${
+                  isExporting || !isValidMigrationPasscode(exportPasscode)
+                    ? 'opacity-40 cursor-not-allowed'
+                    : ''
+                }`}
+                style={{
+                  backgroundColor: 'var(--bubble-me-bg)',
+                  color: 'var(--bubble-me-text)',
+                }}
+              >
+                <Download className="w-4 h-4" />
+                {isExporting ? 'Exporting...' : 'Export'}
+              </button>
+            </form>
+
+            {/* Import Encrypted Backup: File selection -> 6-digit passcode -> Import */}
+            <form onSubmit={handleImportMigration} className="space-y-3 pt-4 border-t border-white/15">
+              <div className="flex items-center gap-2 text-sm font-bold">
+                <Upload className="w-4 h-4 opacity-85" />
+                <span>Import Backup</span>
+              </div>
+
+              <input
+                ref={migrationFileInputRef}
+                type="file"
+                accept=".json,.migration.json,application/json"
+                onChange={(e) => void handleMigrationFileSelect(e)}
+                className="hidden"
+              />
+
+              <button
+                type="button"
+                onClick={() => migrationFileInputRef.current?.click()}
+                className="w-full py-3 px-4 rounded-2xl text-sm font-semibold btn-uniform gap-2 min-h-[44px]"
+              >
+                <FolderOpen className="w-4 h-4 shrink-0" />
+                <span className="truncate">
+                  {importFileName || 'Choose .migration.json Backup File'}
+                </span>
+              </button>
+
+              <input
+                type="password"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                value={importPasscode}
+                onChange={(e) => {
+                  setImportPasscode(sanitizeSixDigitInput(e.target.value));
+                  setImportError(null);
+                }}
+                placeholder="6-digit passcode"
+                aria-label="Import 6-digit passcode"
+                autoComplete="off"
+                className="w-full bg-black/20 coal-card rounded-2xl border-2 border-white/15 px-4 py-3 text-base font-mono tracking-[0.35em] text-center placeholder:tracking-normal placeholder:font-publicSans placeholder:text-sm placeholder:opacity-45 focus:outline-none focus:border-white/50 min-h-[48px]"
+              />
+
+              {importError && (
+                <p className="text-xs text-red-300 font-semibold px-1">{importError}</p>
+              )}
+
+              <button
+                type="submit"
+                disabled={
+                  isImporting || !importArchiveJson || !isValidMigrationPasscode(importPasscode)
+                }
+                className={`w-full py-3 rounded-full text-sm font-bold btn-uniform gap-2 min-h-[44px] ${
+                  isImporting || !importArchiveJson || !isValidMigrationPasscode(importPasscode)
+                    ? 'opacity-40 cursor-not-allowed'
+                    : ''
+                }`}
+              >
+                <Upload className="w-4 h-4" />
+                {isImporting ? 'Importing...' : 'Import'}
+              </button>
+            </form>
+          </div>
+        </section>
       </div>
     </div>
   );

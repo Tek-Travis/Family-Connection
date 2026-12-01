@@ -777,20 +777,30 @@ async function runControlledTrackerWebRtcTests() {
     await pageUi.getByPlaceholder('e.g. Johnson').fill('Miller');
     await pageUi.getByRole('button', { name: 'Start Family Connection' }).click();
 
-    // Advance past splash screen and wait for SettingsScreen
+    // Advance past splash screen and inspect live P2P Network & Privacy panel on HomeScreen
     await pageUi.getByText('P2P Network & Privacy').waitFor({ timeout: 10_000 });
     await pageUi.getByText('P2P Network & Privacy').click();
-    await pageUi.getByText('PBKDF2-SHA256 (310,000 iterations) + AES-256-GCM').waitFor({ timeout: 5_000 });
-    await pageUi.getByText('is not encrypted by the app').waitFor({ timeout: 5_000 });
+    await pageUi.getByText('Decentralized P2P Diagnostics').waitFor({ timeout: 5_000 });
+    await pageUi.getByText('Live Power & Online Status').waitFor({ timeout: 5_000 });
+    await pageUi.getByText('Discovery & Signaling').waitFor({ timeout: 5_000 });
+    await pageUi.getByText('Group Mesh').waitFor({ timeout: 5_000 });
+    await pageUi.getByText('WebRTC Channels').waitFor({ timeout: 5_000 });
 
-    // Check AddMemberModal preserves case & invalid chars cleanly
+    // Check AddMemberModal auto-uppercases letters & preserves invalid chars cleanly
     await pageUi.getByRole('button', { name: 'ADD FAMILY MEMBER', exact: true }).click();
-    const inviteField = pageUi.getByPlaceholder('XXXX-XXXX-XXXX-XXXX');
-    await inviteField.fill('K7#mQ2v!R@9tL4$x');
-    assert.equal(await inviteField.inputValue(), 'K7#m-Q2v!-R@9t-L4$x');
-    await inviteField.fill('K7#m Q2v! R@9t L4$=');
+    const inviteField = pageUi.getByPlaceholder('XXXX-XXXX-XXXX-XXXX-XXXX');
+    await inviteField.fill('abcdefghijklmnopqrst');
+    assert.equal(await inviteField.inputValue(), 'ABCD-EFGH-IJKL-MNOP-QRST');
+    await inviteField.fill('ABCD EFGH IJKL MNOP QRS1');
     await pageUi.getByRole('button', { name: 'Add Family Member', exact: true }).click();
     await pageUi.getByText('Invalid invite code format').waitFor({ timeout: 5_000 });
+    await pageUi.getByRole('button', { name: 'Close', exact: true }).click();
+
+    // Check SettingsScreen has 6. Coal theme and streamlined 6-digit migration inputs
+    await pageUi.getByText('Settings', { exact: true }).click();
+    await pageUi.getByText('6. Coal').waitFor({ timeout: 5_000 });
+    await pageUi.getByLabel('Export 6-digit passcode').waitFor({ timeout: 5_000 });
+    await pageUi.getByLabel('Import 6-digit passcode').waitFor({ timeout: 5_000 });
 
     const openedChannels = await pageUi.evaluate(() => window.__fcOpenedChannels || []);
     assert.ok(
@@ -798,7 +808,7 @@ async function runControlledTrackerWebRtcTests() {
       'Cutover UI bundle must never instantiate legacy signaling.ts BroadcastChannel'
     );
     console.log(
-      'PASS [Cutover UI Verification]: Real React UI screens, accurate PBKDF2-SHA256 + AES-256-GCM / unencrypted-DB disclosure, case/symbol invite validation, and 0 legacy signaling BroadcastChannel'
+      'PASS [Cutover UI Verification]: Real React UI screens, live P2P diagnostics, 6. Coal theme, 6-digit migration UI, 20-letter A-Z invite validation, and 0 legacy signaling BroadcastChannel'
     );
 
     // Verify ZERO private key, invite code, or plaintext message leakage in console/errors

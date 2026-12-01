@@ -67,7 +67,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
             <span className="text-[11px] font-bold uppercase tracking-wider opacity-60 ml-3 mb-1 block">
               First Name
             </span>
-            <div className="flex items-center bg-black/20 rounded-2xl border-2 border-white/15 px-4 py-3">
+            <div className="flex items-center bg-black/20 coal-card rounded-2xl border-2 border-white/15 px-4 py-3">
               <User className="w-5 h-5 opacity-50 mr-2 shrink-0" />
               <input
                 className="w-full bg-transparent text-lg font-medium placeholder:opacity-40 focus:outline-none"
@@ -83,7 +83,7 @@ export const ProfileSetupModal: React.FC<ProfileSetupModalProps> = ({
             <span className="text-[11px] font-bold uppercase tracking-wider opacity-60 ml-3 mb-1 block">
               Last Name
             </span>
-            <div className="flex items-center bg-black/20 rounded-2xl border-2 border-white/15 px-4 py-3">
+            <div className="flex items-center bg-black/20 coal-card rounded-2xl border-2 border-white/15 px-4 py-3">
               <User className="w-5 h-5 opacity-50 mr-2 shrink-0" />
               <input
                 className="w-full bg-transparent text-lg font-medium placeholder:opacity-40 focus:outline-none"

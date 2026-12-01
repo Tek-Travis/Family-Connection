@@ -36,7 +36,9 @@ export interface UserIdentity {
   rsaPublicKeySpki?: string; // Base64 SPKI RSA key for Chitchatter ChatRoom
   rsaPrivateKeyPkcs8?: string; // Base64 PKCS8 RSA key for Chitchatter ChatRoom
   avatarDataUrl?: string; // Optional profile photo Data URL stored locally
-  inviteCode: string; // Exact 16-meaningful-char shared family code (K7#m-Q2v!-R@9t-L4$x)
+  avatarHash?: string; // SHA-256 digest of avatarDataUrl for once-per-update sync
+  profileUpdatedAt?: number; // Timestamp of last profile name/avatar update
+  inviteCode: string; // Exact 20-letter shared family code (XXXX-XXXX-XXXX-XXXX-XXXX, A-Z only)
   created: number;
 }
 
@@ -54,6 +56,8 @@ export interface FamilyMember {
   signPublicKey?: string;
   deviceKeyIds?: string[];
   avatarDataUrl?: string;
+  avatarHash?: string;
+  profileUpdatedAt?: number;
   role?: MemberRole;
   joinedAtEpoch?: number;
   status?: 'active' | 'removed' | 'left';
@@ -312,4 +316,5 @@ export type EarthyTheme =
   | 'theme-earthy-2'
   | 'theme-earthy-3'
   | 'theme-earthy-4'
-  | 'theme-earthy-5';
+  | 'theme-earthy-5'
+  | 'theme-earthy-6';

@@ -16,14 +16,12 @@ import {
   RosterSnapshot,
   UserIdentity,
 } from '../types.ts';
+import { playNotification } from '../services/soundEffects.ts';
 
-// Shared invitation code alphabets:
-// - 4 groups of 4 separated by 3 dashes ('-')
-// - '-' is excluded from meaningful code characters and reserved solely for dashes
-// - Each group has 3 case-sensitive alphanumeric chars + 1 approved symbol at a CSPRNG position
-export const INVITE_ALNUM_CHARS =
-  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-export const INVITE_SYMBOL_CHARS = '!@#$%^&*+?';
+// Shared invitation code alphabet:
+// - 5 blocks of 4 uppercase English letters (A-Z only) separated by 4 hyphens ('-')
+// - Total: 20 meaningful letters + 4 hyphens = 24 characters (XXXX-XXXX-XXXX-XXXX-XXXX)
+export const INVITE_ALPHA_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
 const PBKDF2_ITERATIONS = 310_000;
 const UINT32_RANGE = 2 ** 32;
@@ -87,56 +85,28 @@ export async function sha256Hex(input: string | Uint8Array): Promise<string> {
 
 /**
  * Generates an exact shared family invitation code in the format:
- *   XXXX-XXXX-XXXX-XXXX
- * where each 4-character block has 3 case-sensitive alphanumeric chars
- * and 1 approved symbol ('-' excluded) placed at a CSPRNG position.
+ *   XXXX-XXXX-XXXX-XXXX-XXXX
+ * using 20 CSPRNG uppercase letters (A-Z only) in 5 blocks of 4 separated by hyphens.
  */
 export function generateSharedInviteCode(): string {
   const groups: string[] = [];
-  for (let g = 0; g < 4; g++) {
-    const chars = [
-      INVITE_ALNUM_CHARS[secureRandomInt(INVITE_ALNUM_CHARS.length)],
-      INVITE_ALNUM_CHARS[secureRandomInt(INVITE_ALNUM_CHARS.length)],
-      INVITE_ALNUM_CHARS[secureRandomInt(INVITE_ALNUM_CHARS.length)],
-      INVITE_SYMBOL_CHARS[secureRandomInt(INVITE_SYMBOL_CHARS.length)],
-    ];
-    for (let i = chars.length - 1; i > 0; i--) {
-      const j = secureRandomInt(i + 1);
-      const tmp = chars[i];
-      chars[i] = chars[j];
-      chars[j] = tmp;
+  for (let g = 0; g < 5; g++) {
+    let block = '';
+    for (let c = 0; c < 4; c++) {
+      block += INVITE_ALPHA_CHARS[secureRandomInt(INVITE_ALPHA_CHARS.length)];
     }
-    groups.push(chars.join(''));
+    groups.push(block);
   }
   return groups.join('-');
 }
 
 /**
- * Strict case-sensitive validator for XXXX-XXXX-XXXX-XXXX shared family invite codes.
+ * Strict validator for XXXX-XXXX-XXXX-XXXX-XXXX (20 uppercase A-Z letters in 5 blocks of 4).
  */
 export function validateSharedInviteCode(rawCode: string): boolean {
   if (typeof rawCode !== 'string') return false;
   const trimmed = rawCode.trim();
-  const groups = trimmed.split('-');
-  if (groups.length !== 4) return false;
-
-  for (const group of groups) {
-    if (group.length !== 4) return false;
-    let alnumCount = 0;
-    let symbolCount = 0;
-    for (const ch of group) {
-      if (ch === '-') return false;
-      if (INVITE_ALNUM_CHARS.includes(ch)) {
-        alnumCount++;
-      } else if (INVITE_SYMBOL_CHARS.includes(ch)) {
-        symbolCount++;
-      } else {
-        return false;
-      }
-    }
-    if (alnumCount !== 3 || symbolCount !== 1) return false;
-  }
-  return true;
+  return /^[A-Z]{4}(?:-[A-Z]{4}){4}$/.test(trimmed);
 }
 
 /**
@@ -387,8 +357,13 @@ export async function upgradeLegacyIdentity(
       deviceSignPublicKey
     ));
 
+  const inviteCode = validateSharedInviteCode(identity.inviteCode)
+    ? identity.inviteCode.trim()
+    : generateSharedInviteCode();
+
   return {
     ...identity,
+    inviteCode,
     memberId,
     deviceKeyId,
     signPublicKey,
@@ -1125,12 +1100,18 @@ async function deriveMigrationAesKey(
   );
 }
 
+export const MIGRATION_PASSCODE_REGEX = /^\d{6}$/;
+
+export function isValidMigrationPasscode(passcode: string): boolean {
+  return MIGRATION_PASSCODE_REGEX.test(passcode);
+}
+
 export async function exportMigrationArchive(
   passphrase: string,
   payload: DeviceMigrationPayload
 ): Promise<string> {
-  if (typeof passphrase !== 'string' || passphrase.length < 8) {
-    throw new Error('Migration passphrase must be at least 8 characters');
+  if (typeof passphrase !== 'string' || !MIGRATION_PASSCODE_REGEX.test(passphrase)) {
+    throw new Error('Migration passcode must be exactly 6 numeric digits');
   }
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -1183,8 +1164,8 @@ export async function decryptMigrationArchive(
   passphrase: string,
   rawArchiveJson: string
 ): Promise<DeviceMigrationPayload> {
-  if (typeof passphrase !== 'string' || !passphrase) {
-    throw new Error('Passphrase is required');
+  if (typeof passphrase !== 'string' || !MIGRATION_PASSCODE_REGEX.test(passphrase)) {
+    throw new Error('Migration passcode must be exactly 6 numeric digits');
   }
   let parsedArchive: unknown;
   try {
@@ -1282,32 +1263,8 @@ export function clearIdentity(): void {
 }
 
 /**
- * 100% offline Web Audio API message chime.
+ * 100% offline Web Audio API notification chime (governed by Settings audio & Vibrate Only).
  */
 export function playNotificationChime(): void {
-  try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext })
-        .webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(698.46, ctx.currentTime);
-    osc.frequency.setValueAtTime(880, ctx.currentTime + 0.12);
-
-    gain.gain.setValueAtTime(0.18, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.45);
-
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-
-    osc.start();
-    osc.stop(ctx.currentTime + 0.45);
-  } catch {
-    // Graceful fallback if audio is autoplay-restricted
-  }
+  playNotification();
 }

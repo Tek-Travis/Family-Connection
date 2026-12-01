@@ -1,7 +1,23 @@
 /**
- * Incoming-call ringtone using the existing notification chime's sound settings.
- * Three complete chimes, then a pause; incoming calls only.
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
  */
+
+import {
+  AudioSettings,
+  getAudioSettings,
+  stopVibration,
+  subscribeAudioSettings,
+  triggerRingVibrationPulse,
+} from './audioSettings.ts';
+import {
+  SOUND_SETTINGS,
+  computeScaledSoundVolume,
+  disposeAudioEngine,
+  getOrCreateAudioContext,
+  playChimeOnContext,
+  unlockAudioEngine,
+} from './soundEffects.ts';
 
 interface RingtoneCall {
   callId: string;
@@ -9,15 +25,19 @@ interface RingtoneCall {
   state: string;
 }
 
-let context: AudioContext | null = null;
+const INTER_CYCLE_PAUSE_MS = 1400;
+
 let timer: ReturnType<typeof setTimeout> | null = null;
+let vibrateTimer: ReturnType<typeof setTimeout> | null = null;
+let vibrationActive = false;
 let ringingCallId: string | null = null;
 let silencedCallId: string | null = null;
 let generation = 0;
+let unsubscribeSettings: (() => void) | null = null;
 
 const voices = new Map<OscillatorNode, GainNode>();
 
-function stopPlayback(): void {
+function stopAudioPlayback(): void {
   generation += 1;
 
   if (timer !== null) {
@@ -30,7 +50,7 @@ function stopPlayback(): void {
     try {
       oscillator.stop();
     } catch {
-      // The oscillator may already have ended.
+      // Oscillator may already have ended.
     }
     oscillator.disconnect();
   }
@@ -38,38 +58,59 @@ function stopPlayback(): void {
   voices.clear();
 }
 
-function playChime(ctx: AudioContext): void {
-  const oscillator = ctx.createOscillator();
-  const gain = ctx.createGain();
-  const now = ctx.currentTime;
-
-  oscillator.type = 'sine';
-  oscillator.frequency.setValueAtTime(698.46, now);
-  oscillator.frequency.setValueAtTime(880, now + 0.12);
-
-  gain.gain.setValueAtTime(0.18, now);
-  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-
-  oscillator.connect(gain);
-  gain.connect(ctx.destination);
-  voices.set(oscillator, gain);
-
-  oscillator.onended = () => {
-    oscillator.disconnect();
-    gain.disconnect();
-    voices.delete(oscillator);
-  };
-
-  oscillator.start(now);
-  oscillator.stop(now + 0.45);
+function stopVibrationLoop(): void {
+  if (vibrateTimer !== null) {
+    clearTimeout(vibrateTimer);
+    vibrateTimer = null;
+  }
+  if (vibrationActive) {
+    vibrationActive = false;
+    stopVibration();
+  }
 }
 
-function beginPattern(): void {
-  const ctx = context;
+function stopAllPlayback(): void {
+  stopAudioPlayback();
+  stopVibrationLoop();
+}
+
+function beginVibrationPattern(): void {
+  if (!ringingCallId || ringingCallId === silencedCallId || vibrateTimer !== null) {
+    return;
+  }
+
+  const token = generation;
+  const tickVibrate = () => {
+    vibrateTimer = null;
+    const settings = getAudioSettings();
+    if (
+      token !== generation ||
+      !settings.vibrateOnly ||
+      !ringingCallId ||
+      ringingCallId === silencedCallId
+    ) {
+      return;
+    }
+    if (triggerRingVibrationPulse()) {
+      vibrationActive = true;
+    }
+    vibrateTimer = setTimeout(tickVibrate, 1200);
+  };
+
+  tickVibrate();
+}
+
+function beginAudioPattern(): void {
+  const settings = getAudioSettings();
+  const c = SOUND_SETTINGS.ringtone;
+  const effectiveVolume = computeScaledSoundVolume(
+    c.volume,
+    settings.callsVolume,
+    settings.vibrateOnly
+  );
 
   if (
-    !ctx ||
-    ctx.state !== 'running' ||
+    effectiveVolume <= 0 ||
     !ringingCallId ||
     ringingCallId === silencedCallId ||
     timer !== null ||
@@ -78,16 +119,28 @@ function beginPattern(): void {
     return;
   }
 
+  const ctx = getOrCreateAudioContext();
+  if (!ctx || ctx.state !== 'running') {
+    return;
+  }
+
   const token = generation;
+  const burstStepMs = (c.repeatGap * 1000) / c.playbackSpeed;
   let beat = 0;
 
   const tick = () => {
     timer = null;
+    const latest = getAudioSettings();
+    const vol = computeScaledSoundVolume(
+      c.volume,
+      latest.callsVolume,
+      latest.vibrateOnly
+    );
 
     if (
       token !== generation ||
-      context !== ctx ||
       ctx.state !== 'running' ||
+      vol <= 0 ||
       !ringingCallId ||
       ringingCallId === silencedCallId
     ) {
@@ -95,17 +148,28 @@ function beginPattern(): void {
     }
 
     try {
-      playChime(ctx);
+      playChimeOnContext(
+        ctx,
+        c,
+        vol,
+        (oscillator, gain) => {
+          voices.set(oscillator, gain);
+        },
+        (oscillator) => {
+          voices.delete(oscillator);
+        }
+      );
     } catch {
-      stopPlayback();
+      stopAudioPlayback();
       return;
     }
 
     beat += 1;
-
-    // 450 ms chime + 150 ms gap; after beat 3, 1500 ms silence.
-    const delay = beat === 3 ? 1950 : 600;
-    if (beat === 3) beat = 0;
+    let delay = burstStepMs;
+    if (beat >= c.repeats) {
+      beat = 0;
+      delay = burstStepMs + INTER_CYCLE_PAUSE_MS;
+    }
 
     timer = setTimeout(tick, delay);
   };
@@ -113,69 +177,82 @@ function beginPattern(): void {
   tick();
 }
 
-export async function unlockIncomingCallRingtone(): Promise<void> {
-  try {
-    if (!context || context.state === 'closed') {
-      const AudioCtor =
-        window.AudioContext ||
-        (window as unknown as {
-          webkitAudioContext?: typeof AudioContext;
-        }).webkitAudioContext;
-
-      if (!AudioCtor) return;
-      context = new AudioCtor();
-    }
-
-    const ctx = context;
-
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
-    }
-
-    if (context === ctx) {
-      beginPattern();
-    }
-  } catch {
-    // Audio failure must not interrupt calling or messaging.
+function syncRingPatternForSettings(settings: AudioSettings = getAudioSettings()): void {
+  if (!ringingCallId || ringingCallId === silencedCallId) {
+    stopAllPlayback();
+    return;
   }
+
+  if (settings.vibrateOnly) {
+    stopAudioPlayback();
+    beginVibrationPattern();
+    return;
+  }
+
+  stopVibrationLoop();
+  if (settings.callsVolume <= 0) {
+    stopAudioPlayback();
+    return;
+  }
+
+  beginAudioPattern();
+}
+
+function ensureSettingsSubscription(): void {
+  if (unsubscribeSettings) return;
+  unsubscribeSettings = subscribeAudioSettings((settings) => {
+    if (ringingCallId && ringingCallId !== silencedCallId) {
+      // Restart pattern immediately so Vibrate Only / volume edits reflect live mid-ring
+      stopAudioPlayback();
+      syncRingPatternForSettings(settings);
+    }
+  });
+}
+
+export async function unlockIncomingCallRingtone(): Promise<void> {
+  ensureSettingsSubscription();
+  await unlockAudioEngine();
+  syncRingPatternForSettings();
 }
 
 export function syncIncomingCallRingtone(call: RingtoneCall | null): void {
+  ensureSettingsSubscription();
+
   if (
     !call ||
     call.direction !== 'incoming' ||
     call.state !== 'ringing_incoming'
   ) {
     ringingCallId = null;
-    stopPlayback();
+    stopAllPlayback();
     return;
   }
 
   if (ringingCallId !== call.callId) {
-    stopPlayback();
+    stopAllPlayback();
     ringingCallId = call.callId;
   }
 
-  beginPattern();
+  syncRingPatternForSettings();
 }
 
 export function silenceIncomingCallRingtone(callId: string): void {
   silencedCallId = callId;
 
   if (ringingCallId === callId) {
-    stopPlayback();
+    stopAllPlayback();
   }
 }
 
 export function disposeIncomingCallRingtone(): void {
   ringingCallId = null;
   silencedCallId = null;
-  stopPlayback();
+  stopAllPlayback();
 
-  const ctx = context;
-  context = null;
-
-  if (ctx && ctx.state !== 'closed') {
-    void ctx.close().catch(() => {});
+  if (unsubscribeSettings) {
+    unsubscribeSettings();
+    unsubscribeSettings = null;
   }
+
+  disposeAudioEngine();
 }

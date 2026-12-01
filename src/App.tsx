@@ -14,24 +14,26 @@ import {
 import { storageManager } from './storage/indexedDB.ts';
 import { NotificationContainer, notificationManager } from './components/NotificationContainer.tsx';
 import { SplashScreen } from './components/SplashScreen.tsx';
+import { HomeScreen } from './components/HomeScreen.tsx';
 import { SettingsScreen } from './components/SettingsScreen.tsx';
 import { GroupChatScreen } from './components/GroupChatScreen.tsx';
 import { PrivateChatScreen } from './components/PrivateChatScreen.tsx';
 import { ProfileSetupModal } from './components/ProfileSetupModal.tsx';
 import { AddMemberModal } from './components/AddMemberModal.tsx';
-import { ThemeModal } from './components/ThemeModal.tsx';
 import {
   syncIncomingCallRingtone,
   unlockIncomingCallRingtone,
   disposeIncomingCallRingtone,
 } from './services/incomingCallRingtone.ts';
+import { playNotification, unlockAudioEngine } from './services/soundEffects.ts';
 
-type Screen = 'splash' | 'settings' | 'group-chat' | 'private-chat';
+type Screen = 'splash' | 'home' | 'settings' | 'group-chat' | 'private-chat';
 
 export default function App() {
-  // Incoming-call ringtone: independent of the currently displayed screen.
+  // Incoming-call ringtone & Web Audio unlock: independent of the currently displayed screen.
   useEffect(() => {
     const unlock = () => {
+      void unlockAudioEngine();
       void unlockIncomingCallRingtone();
     };
 
@@ -62,7 +64,6 @@ export default function App() {
     nonce: number;
   } | null>(null);
   const [showAddMember, setShowAddMember] = useState(false);
-  const [showThemeModal, setShowThemeModal] = useState(false);
   const [showProfileModal, setShowProfileModal] = useState(false);
   const [theme, setTheme] = useState<EarthyTheme>(() => {
     return (localStorage.getItem('fm_theme') as EarthyTheme) || 'theme-earthy-3';
@@ -83,6 +84,10 @@ export default function App() {
       if (saved && saved.firstName) {
         setMyIdentity(saved);
         await connectionManager.init(saved);
+        const latestSaved = getSavedIdentity();
+        if (latestSaved) {
+          setMyIdentity(latestSaved);
+        }
         const contacts = await storageManager.getContacts();
         setFamilyMembers(contacts);
       } else {
@@ -107,8 +112,25 @@ export default function App() {
       setFamilyMembers(connectionManager.getMembers());
     };
 
-    const onMemberUpdated = () => {
-      setFamilyMembers(connectionManager.getMembers());
+    const onMemberUpdated = (e: Event) => {
+      const updatedMember = (e as CustomEvent<FamilyMember>).detail;
+      const latestMembers = connectionManager.getMembers();
+      setFamilyMembers(latestMembers);
+      if (updatedMember) {
+        setSelectedPeer((prev) => {
+          if (!prev) return prev;
+          const prevId = prev.memberId || prev.identityHash;
+          const updatedId = updatedMember.memberId || updatedMember.identityHash;
+          return connectionManager.isSameMember(prevId, updatedId) ? updatedMember : prev;
+        });
+      }
+    };
+
+    const onIdentityUpdated = (e: Event) => {
+      const updated = (e as CustomEvent<UserIdentity>).detail;
+      if (updated) {
+        setMyIdentity(updated);
+      }
     };
 
     const onJoinedFamily = (e: Event) => {
@@ -139,12 +161,19 @@ export default function App() {
       const custom = e as CustomEvent<ChatMessage>;
       const msg = custom.detail;
       if (!msg.content) return; // Ignore internal delivery-ACK status frames
+      if (connectionManager.isSelfId(msg.senderId)) return;
       const selectedPeerId = selectedPeer?.memberId || selectedPeer?.identityHash;
-      // Show interactive notification if user is not currently in this private chat
-      if (
-        currentScreen !== 'private-chat' ||
-        !connectionManager.isSameMember(selectedPeerId, msg.senderId)
-      ) {
+      const isAppBackground =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const isViewingSenderChat =
+        currentScreen === 'private-chat' &&
+        connectionManager.isSameMember(selectedPeerId, msg.senderId);
+
+      // Play notification chime/vibrate & show toast if away from this chat or app is backgrounded
+      if (isAppBackground || !isViewingSenderChat) {
+        playNotification();
+      }
+      if (!isViewingSenderChat) {
         const sender =
           familyMembers.find((m) =>
             connectionManager.isSameMember(m.memberId || m.identityHash, msg.senderId)
@@ -169,7 +198,15 @@ export default function App() {
     const onGroupMsg = (e: Event) => {
       const custom = e as CustomEvent<ChatMessage>;
       const msg = custom.detail;
-      if (currentScreen !== 'group-chat') {
+      if (connectionManager.isSelfId(msg.senderId)) return;
+      const isAppBackground =
+        typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      const isViewingGroupChat = currentScreen === 'group-chat';
+
+      if (isAppBackground || !isViewingGroupChat) {
+        playNotification();
+      }
+      if (!isViewingGroupChat) {
         notificationManager.show(
           `👥 Family Group: ${msg.senderName}: "${msg.content.slice(0, 25)}${
             msg.content.length > 25 ? '...' : ''
@@ -216,6 +253,7 @@ export default function App() {
     connectionManager.addEventListener('member_added', onMemberAdded);
     connectionManager.addEventListener('member_removed', onMemberRemoved);
     connectionManager.addEventListener('member_updated', onMemberUpdated);
+    connectionManager.addEventListener('identity_updated', onIdentityUpdated);
     connectionManager.addEventListener('joined_family_success', onJoinedFamily);
     connectionManager.addEventListener('onboarding_failed', onOnboardingFailed);
     connectionManager.addEventListener('direct_message_received', onDirectMsg);
@@ -226,6 +264,7 @@ export default function App() {
       connectionManager.removeEventListener('member_added', onMemberAdded);
       connectionManager.removeEventListener('member_removed', onMemberRemoved);
       connectionManager.removeEventListener('member_updated', onMemberUpdated);
+      connectionManager.removeEventListener('identity_updated', onIdentityUpdated);
       connectionManager.removeEventListener('joined_family_success', onJoinedFamily);
       connectionManager.removeEventListener('onboarding_failed', onOnboardingFailed);
       connectionManager.removeEventListener('direct_message_received', onDirectMsg);
@@ -262,13 +301,49 @@ export default function App() {
     setCurrentScreen('private-chat');
   };
 
+  const handleMigrationImported = async () => {
+    const restoredIdentity = getSavedIdentity();
+    if (restoredIdentity && restoredIdentity.firstName) {
+      setMyIdentity(restoredIdentity);
+      await connectionManager.init(restoredIdentity);
+      const latestSaved = getSavedIdentity();
+      if (latestSaved) {
+        setMyIdentity(latestSaved);
+      }
+    }
+    const contacts = await storageManager.getContacts();
+    setFamilyMembers(contacts);
+  };
+
   return (
     <div className="w-full h-screen overflow-hidden relative">
       <NotificationContainer />
 
       <AnimatePresence mode="wait">
         {currentScreen === 'splash' && (
-          <SplashScreen key="splash" onFinish={() => setCurrentScreen('settings')} />
+          <SplashScreen key="splash" onFinish={() => setCurrentScreen('home')} />
+        )}
+
+        {currentScreen === 'home' && myIdentity && (
+          <motion.div
+            key="home"
+            initial={{ opacity: 0, x: 20 }}
+            animate={{ opacity: 1, x: 0 }}
+            exit={{ opacity: 0, x: -20 }}
+            transition={{ duration: 0.25 }}
+            className="w-full h-full overflow-y-auto"
+          >
+            <HomeScreen
+              myIdentity={myIdentity}
+              familyMembers={familyMembers}
+              onOpenGroupChat={() => setCurrentScreen('group-chat')}
+              onOpenPrivateChat={handleOpenPrivateChat}
+              onOpenAddMember={() => setShowAddMember(true)}
+              onOpenSettings={() => setCurrentScreen('settings')}
+              onSwitchIdentity={handleSwitchIdentity}
+              onStartCall={handleStartCallFromList}
+            />
+          </motion.div>
         )}
 
         {currentScreen === 'settings' && myIdentity && (
@@ -282,13 +357,11 @@ export default function App() {
           >
             <SettingsScreen
               myIdentity={myIdentity}
-              familyMembers={familyMembers}
-              onOpenGroupChat={() => setCurrentScreen('group-chat')}
-              onOpenPrivateChat={handleOpenPrivateChat}
-              onOpenAddMember={() => setShowAddMember(true)}
-              onOpenThemeModal={() => setShowThemeModal(true)}
-              onSwitchIdentity={handleSwitchIdentity}
-              onStartCall={handleStartCallFromList}
+              currentTheme={theme}
+              onSelectTheme={setTheme}
+              onIdentityUpdated={(updated) => setMyIdentity(updated)}
+              onMigrationImported={handleMigrationImported}
+              onBack={() => setCurrentScreen('home')}
             />
           </motion.div>
         )}
@@ -305,7 +378,7 @@ export default function App() {
             <GroupChatScreen
               myIdentity={myIdentity}
               familyMembers={familyMembers}
-              onBack={() => setCurrentScreen('settings')}
+              onBack={() => setCurrentScreen('home')}
             />
           </motion.div>
         )}
@@ -335,7 +408,7 @@ export default function App() {
               onBack={() => {
                 setPendingCallRequest(null);
                 setSelectedPeer(null);
-                setCurrentScreen('settings');
+                setCurrentScreen('home');
               }}
             />
           </motion.div>
@@ -355,14 +428,6 @@ export default function App() {
           <AddMemberModal
             myIdentity={myIdentity}
             onClose={() => setShowAddMember(false)}
-          />
-        )}
-
-        {showThemeModal && (
-          <ThemeModal
-            currentTheme={theme}
-            onSelectTheme={setTheme}
-            onClose={() => setShowThemeModal(false)}
           />
         )}
       </AnimatePresence>

@@ -5,8 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  INVITE_ALNUM_CHARS,
-  INVITE_SYMBOL_CHARS,
+  INVITE_ALPHA_CHARS,
   authorizeReplacementDeviceInSnapshot,
   clearIdentity,
   createDefaultFamilyConfig,
@@ -22,6 +21,7 @@ import {
   isAuthorizedActiveDevice,
   isAuthorizedModeratorDevice,
   isCredentialRevokedInSnapshots,
+  isValidMigrationPasscode,
   prepareReplacementDeviceCandidate,
   saveIdentity,
   setDevMode,
@@ -155,54 +155,42 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     });
   });
 
-  it('generates K7#m-Q2v!-R@9t-L4$x invites with CSPRNG unbiased distribution & strict validation', async () => {
-    const symbolPositions = new Set<number>();
-    let hasUpper = false;
-    let hasLower = false;
-    let hasDigit = false;
+  it('generates XXXX-XXXX-XXXX-XXXX-XXXX invites (20 uppercase A-Z letters) with CSPRNG unbiased distribution & strict validation', async () => {
+    const seenLetters = new Set<string>();
 
     for (let i = 0; i < 120; i++) {
       const code = generateSharedInviteCode();
-      expect(code).toHaveLength(19);
+      expect(code).toHaveLength(24);
       expect(validateSharedInviteCode(code)).toBe(true);
 
       const groups = code.split('-');
-      expect(groups).toHaveLength(4);
+      expect(groups).toHaveLength(5);
       for (const g of groups) {
         expect(g).toHaveLength(4);
-        let symCount = 0;
-        let alnumCount = 0;
         for (let idx = 0; idx < 4; idx++) {
           const ch = g[idx];
           expect(ch).not.toBe('-');
-          if (INVITE_SYMBOL_CHARS.includes(ch)) {
-            symCount++;
-            symbolPositions.add(idx);
-          } else if (INVITE_ALNUM_CHARS.includes(ch)) {
-            alnumCount++;
-            if (ch >= 'A' && ch <= 'Z') hasUpper = true;
-            if (ch >= 'a' && ch <= 'z') hasLower = true;
-            if (ch >= '0' && ch <= '9') hasDigit = true;
-          }
+          expect(INVITE_ALPHA_CHARS.includes(ch)).toBe(true);
+          expect(ch >= 'A' && ch <= 'Z').toBe(true);
+          seenLetters.add(ch);
         }
-        expect(symCount).toBe(1);
-        expect(alnumCount).toBe(3);
       }
     }
 
-    expect(symbolPositions.size).toBe(4);
-    expect(hasUpper && hasLower && hasDigit).toBe(true);
+    expect(seenLetters.size).toBe(26);
 
-    expect(validateSharedInviteCode('K7#m-Q2v!-R@9t-L4$x')).toBe(true);
-    expect(validateSharedInviteCode('abcd-efgh-ijkl-mnop')).toBe(false);
-    expect(validateSharedInviteCode('Ab!!-Cd2@-Ef3#-Gh4$')).toBe(false);
-    expect(validateSharedInviteCode('Ab3--Cd4@-Ef5#-Gh6$')).toBe(false);
-    expect(validateSharedInviteCode('Ab3~-Cd4@-Ef5#-Gh6$')).toBe(false);
+    expect(validateSharedInviteCode('ABCD-EFGH-IJKL-MNOP-QRST')).toBe(true);
+    expect(validateSharedInviteCode('abcd-efgh-ijkl-mnop-qrst')).toBe(false);
+    expect(validateSharedInviteCode('ABCD-EFGH-IJKL-MNOP')).toBe(false);
+    expect(validateSharedInviteCode('K7#m-Q2v!-R@9t-L4$x')).toBe(false);
+    expect(validateSharedInviteCode('ABC1-EFGH-IJKL-MNOP-QRST')).toBe(false);
+    expect(validateSharedInviteCode('ABC!-EFGH-IJKL-MNOP-QRST')).toBe(false);
+    expect(validateSharedInviteCode('ABCD--EFGH-IJKL-MNOP-QRST')).toBe(false);
 
-    const rUpper = await deriveInviteRendezvousId('Ab3!-Cd4@-Ef5#-Gh6$');
-    const rLower = await deriveInviteRendezvousId('ab3!-cd4@-ef5#-gh6$');
-    expect(rUpper).not.toBe(rLower);
-    expect(await deriveInviteCommitment('Ab3!-Cd4@-Ef5#-Gh6$')).not.toBe(rUpper);
+    const r1 = await deriveInviteRendezvousId('ABCD-EFGH-IJKL-MNOP-QRST');
+    const r2 = await deriveInviteRendezvousId('ABCD-EFGH-IJKL-MNOP-QRSU');
+    expect(r1).not.toBe(r2);
+    expect(await deriveInviteCommitment('ABCD-EFGH-IJKL-MNOP-QRST')).not.toBe(r1);
   });
 
   it('requires authorized non-revoked moderator-device credentials and rejects revoked devices even when signatures are cryptographically valid', async () => {
@@ -516,6 +504,8 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     expect(upgradedId.identityHash).toBe('legacy-local-hash');
     expect(upgradedId.memberId).toBe('legacy-local-hash');
     expect(upgradedId.deviceKeyId).toBeTruthy();
+    expect(validateSharedInviteCode(upgradedId.inviteCode)).toBe(true);
+    expect(upgradedId.inviteCode).not.toBe('K7#m-Q2v!-R@9t-L4$x');
 
     const fam = await createDefaultFamilyConfig(upgradedId);
     await sm1.saveFamilyConfig(fam);
@@ -756,7 +746,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
       status: 'queued',
     });
 
-    const archiveJson = await sourceSm.exportMigrationBundle('StrongPass!99', oldIdentity);
+    const archiveJson = await sourceSm.exportMigrationBundle('482910', oldIdentity);
     expect(archiveJson).not.toContain('Protected chat line');
     expect(archiveJson).not.toContain(oldIdentity.secretKey);
     expect(archiveJson).not.toContain(oldFam.groupSecretKey);
@@ -776,33 +766,33 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     });
 
     await expect(
-      targetSm.importMigrationBundle('StrongPass!99', '{corrupt-json')
+      targetSm.importMigrationBundle('482910', '{corrupt-json')
     ).rejects.toThrow('Invalid migration archive JSON');
 
     const truncated = archiveJson.slice(0, Math.floor(archiveJson.length / 2));
     await expect(
-      targetSm.importMigrationBundle('StrongPass!99', truncated)
+      targetSm.importMigrationBundle('482910', truncated)
     ).rejects.toThrow('Invalid migration archive JSON');
 
     const weakArchive = JSON.parse(archiveJson);
     weakArchive.iterations = 1000;
     await expect(
-      targetSm.importMigrationBundle('StrongPass!99', JSON.stringify(weakArchive))
+      targetSm.importMigrationBundle('482910', JSON.stringify(weakArchive))
     ).rejects.toThrow('Unsupported or malformed migration archive envelope');
 
     await expect(
-      targetSm.importMigrationBundle('WrongPass123', archiveJson)
+      targetSm.importMigrationBundle('999999', archiveJson)
     ).rejects.toThrow('Invalid passphrase or tampered migration backup');
 
     const tampered = JSON.parse(archiveJson);
     tampered.ciphertextB64 = 'AAAA' + tampered.ciphertextB64.slice(4);
     await expect(
-      decryptMigrationArchive('StrongPass!99', JSON.stringify(tampered))
+      decryptMigrationArchive('482910', JSON.stringify(tampered))
     ).rejects.toThrow('Invalid passphrase or tampered migration backup');
 
     idbHarness.forceAbortOnStore = 'offlineQueue';
     await expect(
-      targetSm.importMigrationBundle('StrongPass!99', archiveJson, 'replace_device')
+      targetSm.importMigrationBundle('482910', archiveJson, 'replace_device')
     ).rejects.toThrow(/Forced tx\.abort\(\)|aborted/i);
     expect(idbHarness.abortedTransactions).toBe(1);
     idbHarness.forceAbortOnStore = null;
@@ -898,7 +888,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
       stateHash: 'state-hash-7-canonical',
     });
 
-    const olderBackupEpoch4 = await exportMigrationArchive('BackupSecret!42', {
+    const olderBackupEpoch4 = await exportMigrationArchive('739104', {
       version: 1,
       exportedAt: Date.now(),
       identity: clara,
@@ -938,7 +928,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     await freshSm.saveFamilyConfig(await createDefaultFamilyConfig(modBob));
 
     const freshRes = await freshSm.importMigrationBundle(
-      'BackupSecret!42',
+      '739104',
       olderBackupEpoch4,
       'replace_device'
     );
@@ -967,7 +957,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     };
     await otherSm.saveFamilyConfig(otherActiveFam);
     await expect(
-      otherSm.importMigrationBundle('BackupSecret!42', olderBackupEpoch4, 'replace_device')
+      otherSm.importMigrationBundle('739104', olderBackupEpoch4, 'replace_device')
     ).rejects.toThrow('Cannot merge backup across unrelated active family');
 
     // Case 3: Local holds verified_current epoch 7 -> protect against lower, equal-identical,
@@ -980,7 +970,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
 
     // 3a. Lower epoch (4 < 7)
     const lowerRes = await smVerified.importMigrationBundle(
-      'BackupSecret!42',
+      '739104',
       olderBackupEpoch4,
       'replace_device'
     );
@@ -989,7 +979,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     expect(await smVerified.hasValidatedFamilyAuthority(fam.familyId)).toBe(true);
 
     // 3b. Equal epoch with IDENTICAL snapshot (7 === 7, matching stateHash/signature)
-    const equalIdenticalArchive = await exportMigrationArchive('BackupSecret!42', {
+    const equalIdenticalArchive = await exportMigrationArchive('739104', {
       version: 1,
       exportedAt: Date.now(),
       identity: clara,
@@ -1002,7 +992,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
       migrationCheckpoints: [],
     });
     const equalIdenticalRes = await smVerified.importMigrationBundle(
-      'BackupSecret!42',
+      '739104',
       equalIdenticalArchive,
       'replace_device'
     );
@@ -1021,7 +1011,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
       signerIdentity: clara,
       stateHash: 'conflicting-hash-7',
     });
-    const equalConflictingArchive = await exportMigrationArchive('BackupSecret!42', {
+    const equalConflictingArchive = await exportMigrationArchive('739104', {
       version: 1,
       exportedAt: Date.now(),
       identity: clara,
@@ -1034,7 +1024,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
       migrationCheckpoints: [],
     });
     const conflictRes = await smVerified.importMigrationBundle(
-      'BackupSecret!42',
+      '739104',
       equalConflictingArchive,
       'replace_device'
     );
@@ -1058,7 +1048,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
       signerIdentity: await createNewIdentity('Forged', 'Mod'), // Not an active mod in local epoch 7!
       stateHash: 'forged-hash-12',
     });
-    const unvalidatedHigherArchive = await exportMigrationArchive('BackupSecret!42', {
+    const unvalidatedHigherArchive = await exportMigrationArchive('739104', {
       version: 1,
       exportedAt: Date.now(),
       identity: clara,
@@ -1071,7 +1061,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
       migrationCheckpoints: [],
     });
     const higherUnvalidatedRes = await smVerified.importMigrationBundle(
-      'BackupSecret!42',
+      '739104',
       unvalidatedHigherArchive,
       'replace_device'
     );
@@ -1083,7 +1073,7 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     expect((await smVerified.getContacts()).map((c) => c.memberId)).toEqual([modBob.memberId]);
 
     // Case 4: Revoked archived credential is rejected cleanly
-    const charlieBackup = await exportMigrationArchive('CharliePass!99', {
+    const charlieBackup = await exportMigrationArchive('654321', {
       version: 1,
       exportedAt: Date.now(),
       identity: charlie,
@@ -1096,7 +1086,44 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
       migrationCheckpoints: [],
     });
     await expect(
-      smVerified.importMigrationBundle('CharliePass!99', charlieBackup, 'replace_device')
+      smVerified.importMigrationBundle('654321', charlieBackup, 'replace_device')
     ).rejects.toThrow('archived member or device is revoked');
+  });
+
+  it('requires strictly 6 numeric digits for migration export and import passcodes', async () => {
+    expect(isValidMigrationPasscode('000000')).toBe(true);
+    expect(isValidMigrationPasscode('482910')).toBe(true);
+    expect(isValidMigrationPasscode('')).toBe(false);
+    expect(isValidMigrationPasscode('12345')).toBe(false);
+    expect(isValidMigrationPasscode('1234567')).toBe(false);
+    expect(isValidMigrationPasscode('12ab56')).toBe(false);
+    expect(isValidMigrationPasscode('StrongPass!99')).toBe(false);
+
+    const alice = await createNewIdentity('Alice', 'Miller');
+    const payload = {
+      version: 1 as const,
+      exportedAt: Date.now(),
+      identity: alice,
+      familyConfig: await createDefaultFamilyConfig(alice),
+      highestVerifiedEpoch: 1,
+      rosterSnapshots: [],
+      contacts: [],
+      messages: [],
+      offlineQueue: [],
+      migrationCheckpoints: [],
+    };
+
+    for (const invalidPasscode of ['', '12345', '1234567', '12ab56', 'StrongPass!99']) {
+      await expect(exportMigrationArchive(invalidPasscode, payload)).rejects.toThrow(
+        'Migration passcode must be exactly 6 numeric digits'
+      );
+      await expect(decryptMigrationArchive(invalidPasscode, '{}')).rejects.toThrow(
+        'Migration passcode must be exactly 6 numeric digits'
+      );
+    }
+
+    const archive = await exportMigrationArchive('012345', payload);
+    const decrypted = await decryptMigrationArchive('012345', archive);
+    expect(decrypted.identity.identityHash).toBe(alice.identityHash);
   });
 });

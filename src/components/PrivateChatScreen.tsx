@@ -27,6 +27,12 @@ import {
 } from '../networking/chitchatterFamilyBridge.ts';
 import { notificationManager } from './NotificationContainer.tsx';
 import { silenceIncomingCallRingtone } from '../services/incomingCallRingtone.ts';
+import { Avatar } from './Avatar.tsx';
+import { playMessage } from '../services/soundEffects.ts';
+import {
+  applyCallAudioVolumeToElement,
+  subscribeAudioSettings,
+} from '../services/audioSettings.ts';
 
 interface PrivateChatScreenProps {
   myIdentity: UserIdentity;
@@ -48,6 +54,7 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
   onBack,
 }) => {
   const peerId = peer.memberId || peer.identityHash;
+  const [livePeer, setLivePeer] = useState<FamilyMember>(peer);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [inputText, setInputText] = useState('');
   const [isConnected, setIsConnected] = useState(false);
@@ -57,6 +64,10 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
       ? existing
       : null;
   });
+
+  useEffect(() => {
+    setLivePeer(peer);
+  }, [peer]);
 
   const localVideoRef = useRef<HTMLVideoElement>(null);
   const remoteVideoRef = useRef<HTMLVideoElement>(null);
@@ -71,6 +82,11 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
     }
   };
 
+  const syncRemoteCallVolume = () => {
+    applyCallAudioVolumeToElement(remoteVideoRef.current);
+    applyCallAudioVolumeToElement(remoteAudioRef.current);
+  };
+
   const attachRemoteMedia = (stream: MediaStream | null) => {
     if (!stream) return;
     if (remoteVideoRef.current && remoteVideoRef.current.srcObject !== stream) {
@@ -79,10 +95,11 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
     if (remoteAudioRef.current && remoteAudioRef.current.srcObject !== stream) {
       remoteAudioRef.current.srcObject = stream;
     }
+    syncRemoteCallVolume();
   };
 
   useEffect(() => {
-    // 1. Promote to active chat in Chitchatter bridge
+    // 1. Promote to active chat in session bridge
     connectionManager.promoteToActiveChat(peerId);
 
     // 2. Load historical messages across memberId and legacy identityHash keys
@@ -106,6 +123,7 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
         connectionManager.isSameMember(msg.chatId, peerId) ||
         connectionManager.isSameMember(msg.senderId, peerId)
       ) {
+        let isNewIncoming = false;
         setMessages((prev) => {
           const idx = prev.findIndex((m) => m.id === msg.id);
           if (idx >= 0) {
@@ -114,8 +132,18 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
             return copy;
           }
           if (!msg.content) return prev;
+          if (!connectionManager.isSelfId(msg.senderId)) {
+            isNewIncoming = true;
+          }
           return [...prev, msg];
         });
+        if (
+          isNewIncoming &&
+          typeof document !== 'undefined' &&
+          document.visibilityState === 'visible'
+        ) {
+          playMessage('received');
+        }
         scrollToBottom();
       }
     });
@@ -168,12 +196,21 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
       }
     });
 
+    const handleMemberUpdated = (e: Event) => {
+      const updated = (e as CustomEvent<FamilyMember>).detail;
+      if (updated && connectionManager.isSameMember(updated.memberId || updated.identityHash, peerId)) {
+        setLivePeer(updated);
+      }
+    };
+    connectionManager.addEventListener('member_updated', handleMemberUpdated);
+
     return () => {
       unsubMsg();
       unsubState();
       unsubStatus();
       unsubTrack();
       unsubCallState();
+      connectionManager.removeEventListener('member_updated', handleMemberUpdated);
       connectionManager.demoteFromActiveChat(peerId);
     };
   }, [peerId]);
@@ -182,8 +219,16 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
     if (activeCall) {
       attachLocalPreview();
       attachRemoteMedia(connectionManager.getRemoteStream());
+      syncRemoteCallVolume();
     }
   }, [activeCall]);
+
+  useEffect(() => {
+    return subscribeAudioSettings((next) => {
+      applyCallAudioVolumeToElement(remoteVideoRef.current, next);
+      applyCallAudioVolumeToElement(remoteAudioRef.current, next);
+    });
+  }, []);
 
   useEffect(() => {
     if (
@@ -214,6 +259,7 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
 
     try {
       const sentMsg = await connectionManager.sendDirectMessage(peerId, text);
+      playMessage('sent');
       setMessages((prev) => {
         if (prev.some((m) => m.id === sentMsg.id)) return prev;
         return [...prev, sentMsg];
@@ -353,7 +399,7 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
 
         <div className="flex flex-col items-center">
           <h1 className="font-bold text-xl font-display tracking-tight">
-            {peer.firstName} {peer.lastName}
+            {livePeer.firstName} {livePeer.lastName}
           </h1>
           <div className="flex items-center gap-1.5 mt-0.5">
             <span
@@ -390,7 +436,7 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
       {/* Messages */}
       <main className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
         <div className="text-center py-2">
-          <span className="text-[10px] font-bold uppercase tracking-widest px-3 py-1 rounded-full bg-black/20 border border-white/10 opacity-70 flex items-center justify-center gap-1.5 w-fit mx-auto">
+          <span className="text-[10px] font-bold uppercase tracking-widest px-3 py-1 rounded-full bg-black/20 coal-card border border-white/10 opacity-70 flex items-center justify-center gap-1.5 w-fit mx-auto">
             <Shield className="w-3 h-3 text-emerald-400" />
             End-to-End Encrypted (TweetNaCl Curve25519)
           </span>
@@ -417,21 +463,19 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
                   isMe ? 'ml-auto flex-row-reverse' : ''
                 }`}
               >
-                <div
-                  className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm shrink-0 border border-white/20 shadow-sm"
+                <Avatar
+                  name={isMe ? myIdentity.firstName : livePeer.firstName}
+                  avatarDataUrl={isMe ? myIdentity.avatarDataUrl : livePeer.avatarDataUrl}
+                  className="w-9 h-9 text-sm border border-white/20"
                   style={{
                     backgroundColor: isMe ? 'rgba(var(--text-color), 0.2)' : 'rgba(0,0,0,0.3)',
                     color: 'rgb(var(--text-color))',
                   }}
-                >
-                  {isMe
-                    ? myIdentity.firstName.substring(0, 1).toUpperCase()
-                    : peer.firstName.substring(0, 1).toUpperCase()}
-                </div>
+                />
 
                 <div className={`space-y-1 ${isMe ? 'items-end' : 'items-start'}`}>
                   <div
-                    className={`p-3.5 px-4 rounded-3xl shadow-md ${
+                    className={`p-3.5 px-4 rounded-3xl ${
                       isMe ? 'rounded-tr-sm chat-bubble-me' : 'rounded-tl-sm chat-bubble-other'
                     }`}
                   >
@@ -475,8 +519,8 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
       >
         <div className="max-w-2xl mx-auto flex items-center gap-2">
           <input
-            className="flex-1 bg-black/25 border-2 border-white/20 rounded-full py-3.5 px-5 text-base placeholder:opacity-40 focus:outline-none focus:border-white/50 transition-colors"
-            placeholder={`Secure message to ${peer.firstName}...`}
+            className="flex-1 bg-black/25 coal-card border-2 border-white/20 rounded-full py-3.5 px-5 text-base placeholder:opacity-40 focus:outline-none focus:border-white/50 transition-colors"
+            placeholder={`Secure message to ${livePeer.firstName}...`}
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
@@ -527,7 +571,7 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
                 P2P {activeCall.mediaType.toUpperCase()} CALL
               </span>
               <h2 className="text-3xl font-bold font-display mt-3">
-                {peer.firstName} {peer.lastName}
+                {livePeer.firstName} {livePeer.lastName}
               </h2>
               <p className="text-sm opacity-60">
                 {activeCall.state === 'ringing_outgoing'
@@ -543,7 +587,7 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
             {/* Video Streams / Avatar Centerpiece */}
             <div className="relative w-full max-w-sm aspect-square my-auto flex items-center justify-center">
               {activeCall.mediaType === 'video' ? (
-                <div className="w-full h-full relative rounded-3xl overflow-hidden bg-stone-900 border-2 border-white/20 shadow-2xl flex items-center justify-center">
+                <div className="w-full h-full relative rounded-3xl overflow-hidden bg-stone-900 border-2 border-white/20 soft-picture-shadow flex items-center justify-center">
                   {/* Remote Video Track */}
                   <video
                     ref={remoteVideoRef}
@@ -554,13 +598,15 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
 
                   {/* Fallback avatar if no video received yet */}
                   <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none opacity-40">
-                    <div className="w-24 h-24 rounded-full bg-white/20 flex items-center justify-center text-4xl font-bold">
-                      {peer.firstName.substring(0, 1)}
-                    </div>
+                    <Avatar
+                      name={livePeer.firstName}
+                      avatarDataUrl={livePeer.avatarDataUrl}
+                      className="w-24 h-24 bg-white/20 text-4xl"
+                    />
                   </div>
 
                   {/* PiP Local Video Track */}
-                  <div className="absolute bottom-3 right-3 w-28 h-36 rounded-2xl overflow-hidden bg-black/60 border border-white/40 shadow-xl">
+                  <div className="absolute bottom-3 right-3 w-28 h-36 rounded-2xl overflow-hidden bg-black/60 border border-white/40 soft-picture-shadow">
                     <video
                       ref={localVideoRef}
                       autoPlay
@@ -572,9 +618,13 @@ export const PrivateChatScreen: React.FC<PrivateChatScreenProps> = ({
                 </div>
               ) : (
                 <div className="flex flex-col items-center justify-center">
-                  <div className="w-36 h-36 rounded-full bg-stone-800 border-4 border-white/30 flex items-center justify-center text-5xl font-bold font-display shadow-2xl relative">
-                    {peer.firstName.substring(0, 1).toUpperCase()}
-                    <span className="absolute -bottom-1 -right-1 w-6 h-6 rounded-full bg-emerald-400 border-2 border-stone-900" />
+                  <div className="relative">
+                    <Avatar
+                      name={livePeer.firstName}
+                      avatarDataUrl={livePeer.avatarDataUrl}
+                      className="w-36 h-36 bg-stone-800 border-4 border-white/30 text-5xl"
+                    />
+                    <span className="absolute bottom-1 right-1 w-6 h-6 rounded-full bg-emerald-400 border-2 border-stone-900" />
                   </div>
                   <div className="flex items-center gap-2 mt-6">
                     <Sparkles className="w-4 h-4 text-emerald-400 animate-pulse" />

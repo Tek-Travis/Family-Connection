@@ -42,6 +42,7 @@ import {
   createDefaultFamilyConfig,
   deriveInviteCommitment,
   deriveInviteRendezvousId,
+  generateSharedInviteCode,
   isAuthorizedActiveDevice,
   isAuthorizedModeratorDevice,
   isCredentialRevokedInSnapshots,
@@ -65,10 +66,12 @@ import {
   OnboardingPermanentAuthReqWire,
   OnboardingPermanentAuthResWire,
   OnboardingRejectionWire,
+  ProfileSyncFrameWire,
   SealedOnboardingBundle,
   SignedGroupEnvelope,
   VerifiedPeerSession,
   checkOnboardingProofSignatureHelper,
+  computeProfileSyncDigest,
   decryptGroupEnvelope,
   encryptGroupEnvelope,
   openOnboardingOffer,
@@ -78,17 +81,22 @@ import {
   signDirectEnvelope,
   signJoinInviteRequest,
   signPeerSessionBinding,
+  signProfileAckFrame,
+  signProfileUpdateFrame,
   verifyAndDecryptDirectEnvelope,
   verifyCallSignalingFrame,
   verifyDeliveryAck,
   verifyJoinInviteRequest,
   verifyPeerSessionBinding,
+  verifyProfileAckFrame,
+  verifyProfileUpdateFrame,
 } from './familyProtocol.ts';
 
 // Trystero action names MUST stay <= 12 characters (`${namespace}.${action}`)
 const ACTION_SESSION_BIND = 'fc_bind' as unknown as PeerAction; // g.fc_bind (9)
 const ACTION_ROSTER_SNAP = 'fc_snap' as unknown as PeerAction; // g.fc_snap (9)
 const ACTION_PRESENCE = 'fc_pres' as unknown as PeerAction; // g.fc_pres (9)
+const ACTION_PROFILE_SYNC = 'fc_prof' as unknown as PeerAction; // g.fc_prof (9)
 const ACTION_GROUP_LARGE = 'fc_msg' as unknown as PeerAction; // g.fc_msg (8)
 const ACTION_ONBOARD_REQ = 'fc_onb' as unknown as PeerAction; // g.fc_onb (8)
 const ACTION_PERM_AUTH = 'fc_auth' as unknown as PeerAction; // g.fc_auth (9)
@@ -217,11 +225,27 @@ interface ActiveRoomSession {
     data: CallSignalingFrameWire,
     opts?: { target?: string }
   ) => Promise<void>;
+  sendProfileSync: (
+    data: ProfileSyncFrameWire,
+    opts?: { target?: string }
+  ) => Promise<void>;
+}
+
+export interface LiveNetworkDiagnosticsSnapshot {
+  meshStatus: 'connected' | 'connecting' | 'offline';
+  powerState: AppPresenceState;
+  discoveryStatus: 'listening' | 'active' | 'offline';
+  groupMeshStatus: GroupMeetingState;
+  groupOnlinePeers: number;
+  webrtcStatus: 'in_call' | 'connected' | 'ready' | 'offline';
+  webrtcConnectedPeers: number;
+  activeCallState: ActiveCallSession['state'] | null;
+  navigatorOnline: boolean;
 }
 
 /**
- * Policy-independent Chitchatter adaptation bridge for Family Connection.
- * Uses Chitchatter ChatRoom, ChatRoomRegistry, TrysteroTransport, and PlatformAdapters
+ * Policy-independent P2P adaptation bridge for Family Connection.
+ * Uses encrypted ChatRoom, ChatRoomRegistry, TrysteroTransport, and PlatformAdapters
  * wired into Stage 2 persistent member/device authority and IndexedDB storage.
  */
 export class ChitchatterFamilyBridge extends EventTarget {
@@ -269,6 +293,7 @@ export class ChitchatterFamilyBridge extends EventTarget {
   private pendingPermAuthWaiters = new Map<string, PendingPermAuthWaiter>();
   private seenMessageIds = new Set<string>();
   private flushingMembers = new Set<string>();
+  private syncedProfileDigestByMember = new Map<string, string>();
 
   // Presence & UI compatibility state
   private appPowerState: AppPresenceState = 'ONLINE';
@@ -489,6 +514,65 @@ export class ChitchatterFamilyBridge extends EventTarget {
     return this.rendezvousSession?.roomId ?? null;
   }
 
+  public getNetworkDiagnostics(): LiveNetworkDiagnosticsSnapshot {
+    const navigatorOnline =
+      typeof navigator !== 'undefined' && typeof navigator.onLine === 'boolean'
+        ? navigator.onLine
+        : true;
+    const hasSession = Boolean(this.activeSession);
+    const hasRendezvous = this.hasActiveRendezvous();
+    const groupMeshStatus = this.getGroupMeetingState();
+    const groupOnlinePeers = this.getGroupOnlinePeerCount();
+    const selfId = this.getSelfMemberId();
+
+    let webrtcConnectedPeers = 0;
+    for (const memberId of this.verifiedByMemberId.keys()) {
+      if (memberId !== selfId) {
+        webrtcConnectedPeers += 1;
+      }
+    }
+
+    const activeCallState = this.activeCall?.state ?? null;
+    const discoveryStatus: LiveNetworkDiagnosticsSnapshot['discoveryStatus'] =
+      !navigatorOnline
+        ? 'offline'
+        : hasRendezvous
+        ? 'listening'
+        : hasSession
+        ? 'active'
+        : 'offline';
+
+    const webrtcStatus: LiveNetworkDiagnosticsSnapshot['webrtcStatus'] =
+      !navigatorOnline || !hasSession
+        ? 'offline'
+        : activeCallState
+        ? 'in_call'
+        : webrtcConnectedPeers > 0
+        ? 'connected'
+        : 'ready';
+
+    const meshStatus: LiveNetworkDiagnosticsSnapshot['meshStatus'] =
+      !navigatorOnline
+        ? 'offline'
+        : hasSession && groupMeshStatus === 'CONNECTED'
+        ? 'connected'
+        : hasSession
+        ? 'connecting'
+        : 'offline';
+
+    return {
+      meshStatus,
+      powerState: this.appPowerState,
+      discoveryStatus,
+      groupMeshStatus,
+      groupOnlinePeers,
+      webrtcStatus,
+      webrtcConnectedPeers,
+      activeCallState,
+      navigatorOnline,
+    };
+  }
+
   private runAsyncSafe(context: string, p: Promise<unknown>): void {
     void p.catch((err) => {
       const normalized = err instanceof Error ? err : new Error(String(err));
@@ -512,11 +596,12 @@ export class ChitchatterFamilyBridge extends EventTarget {
     this.destroyed = false;
     await this.storage.init();
 
-    const upgraded = await upgradeLegacyIdentity(rawIdentity);
+    let upgraded = await upgradeLegacyIdentity(rawIdentity);
+    let identityChanged = upgraded.inviteCode !== rawIdentity.inviteCode;
     this.identity = upgraded;
 
     if (!upgraded.rsaPublicKeySpki || !upgraded.rsaPrivateKeyPkcs8) {
-      throw new Error('Identity missing Chitchatter RSA credentials');
+      throw new Error('Identity missing RSA chat credentials');
     }
 
     const [pubKey, privKey, rsaUid] = await Promise.all([
@@ -538,15 +623,76 @@ export class ChitchatterFamilyBridge extends EventTarget {
 
     // Load or initialize FamilyGroupConfig & RosterSnapshot
     let fam = await this.storage.getActiveFamilyConfig();
+    let rotatedFamilyInviteCode = false;
     if (!fam) {
       fam = await createDefaultFamilyConfig(upgraded);
       await this.storage.saveFamilyConfig(fam);
+    } else if (!validateSharedInviteCode(fam.inviteCode)) {
+      const nextInviteCode = validateSharedInviteCode(upgraded.inviteCode)
+        ? upgraded.inviteCode
+        : generateSharedInviteCode();
+      fam = {
+        ...fam,
+        inviteCode: nextInviteCode,
+        updatedAt: Date.now(),
+      };
+      await this.storage.saveFamilyConfig(fam);
+      rotatedFamilyInviteCode = true;
     }
+
+    if (upgraded.inviteCode !== fam.inviteCode) {
+      upgraded = { ...upgraded, inviteCode: fam.inviteCode };
+      this.identity = upgraded;
+      identityChanged = true;
+    }
+
+    if (identityChanged) {
+      this.saveIdentityFn(upgraded);
+      this.dispatchEvent(new CustomEvent('identity_updated', { detail: upgraded }));
+    }
+
     this.activeFamily = fam;
 
     let snap = await this.storage.getLatestRosterSnapshot(fam.familyId);
     if (!snap) {
       snap = await this.createInitialFounderSnapshot(fam, upgraded);
+      await this.storage.saveRosterSnapshot(snap);
+      await this.storage.setHighestVerifiedEpoch(fam.familyId, snap.epoch);
+    } else if (
+      rotatedFamilyInviteCode &&
+      isAuthorizedModeratorDevice(
+        { ...snap, trustState: 'verified_current' },
+        selfMemberId,
+        upgraded.deviceKeyId!
+      )
+    ) {
+      const nextEpoch = Math.max(snap.epoch + 1, fam.epoch + 1);
+      const inviteCommitment = await deriveInviteCommitment(fam.inviteCode);
+      const nextStateHash = await sha256Hex(
+        `fc:state:${fam.familyId}:${nextEpoch}:rotate-invite:${inviteCommitment}`
+      );
+      const updatedSnap = signRosterSnapshotWithModeratorDevice(
+        {
+          ...snap,
+          snapshotKey: `${fam.familyId}:${nextEpoch}:${nextStateHash}`,
+          epoch: nextEpoch,
+          prevSnapshotHash: snap.stateHash,
+          inviteCommitment,
+          stateHash: nextStateHash,
+          clockVector: {
+            ...snap.clockVector,
+            [selfMemberId]: (snap.clockVector[selfMemberId] ?? 0) + 1,
+          },
+          signerModId: selfMemberId,
+          signerDeviceKeyId: upgraded.deviceKeyId!,
+          trustState: 'verified_current',
+        },
+        upgraded
+      );
+      snap = updatedSnap;
+      fam = { ...fam, epoch: nextEpoch, updatedAt: Date.now() };
+      this.activeFamily = fam;
+      await this.storage.saveFamilyConfig(fam);
       await this.storage.saveRosterSnapshot(snap);
       await this.storage.setHighestVerifiedEpoch(fam.familyId, snap.epoch);
     }
@@ -752,6 +898,12 @@ export class ChitchatterFamilyBridge extends EventTarget {
         ACTION_CALL_SIG,
         ActionNamespace.DIRECT_MESSAGE
       );
+    const [sendProfileSync, onProfileSync, , offProfileSync] =
+      makeTypedAction<ProfileSyncFrameWire>(
+        transport,
+        ACTION_PROFILE_SYNC,
+        ActionNamespace.GROUP
+      );
 
     const session: ActiveRoomSession = {
       roomId: fam.familyRoomId,
@@ -766,6 +918,7 @@ export class ChitchatterFamilyBridge extends EventTarget {
         offDirectE2EE,
         offDirectAck,
         offCallSig,
+        offProfileSync,
       ],
       sendBind: (d, opts) => sendBind(d, opts),
       sendSnap: (d, opts) => sendSnap(d, opts),
@@ -775,6 +928,7 @@ export class ChitchatterFamilyBridge extends EventTarget {
       sendDirectE2EE: (d, opts) => sendDirectE2EE(d, opts),
       sendDirectAck: (d, opts) => sendDirectAck(d, opts),
       sendCallSig: (d, opts) => sendCallSig(d, opts),
+      sendProfileSync: (d, opts) => sendProfileSync(d, opts),
     };
 
     this.activeSession = session;
@@ -838,6 +992,13 @@ export class ChitchatterFamilyBridge extends EventTarget {
       this.runAsyncSafe(
         'handleIncomingCallSignal',
         this.handleIncomingCallSignal(frame, peerId)
+      );
+    });
+
+    onProfileSync((frame, { peerId }) => {
+      this.runAsyncSafe(
+        'handleIncomingProfileSync',
+        this.handleIncomingProfileSync(frame, peerId)
       );
     });
 
@@ -1019,6 +1180,9 @@ export class ChitchatterFamilyBridge extends EventTarget {
 
     // Flush any sender-queued offline DMs for this authenticated member
     await this.flushOfflineQueue(binding.memberId);
+
+    // Sync own profile picture / updated name once if not yet acknowledged by this peer
+    await this.syncOwnProfileToPeerIfNeeded(binding.memberId, peerId);
 
     // Check if any permanent onboarding auth request was waiting on this binding
     const waitingPermReq = this.pendingPermReqByPeer.get(peerId);
@@ -1254,6 +1418,7 @@ export class ChitchatterFamilyBridge extends EventTarget {
     this.pendingInviteRequests.clear();
     await r.room.leave();
     r.transport.leaveRoom();
+    this.dispatchEvent(new CustomEvent('network_diagnostics_change'));
   }
 
   private async ensureRendezvousListening(inviteCode: string): Promise<void> {
@@ -1339,6 +1504,7 @@ export class ChitchatterFamilyBridge extends EventTarget {
 
     sessionRef.cleanups.push(unsubVerif, unsubJoin);
     await room.join();
+    this.dispatchEvent(new CustomEvent('network_diagnostics_change'));
   }
 
   private async tryProcessJoinInviteRequest(peerId: string): Promise<void> {
@@ -2210,7 +2376,6 @@ export class ChitchatterFamilyBridge extends EventTarget {
 
       if (this.activeChatPeerId !== senderSession.memberId) {
         this.incrementUnread(senderSession.memberId);
-        this.adapters.sound.playNewMessageSound();
       }
 
       this.directMessageCallbacks.forEach((cb) => cb(msg));
@@ -3131,6 +3296,213 @@ export class ChitchatterFamilyBridge extends EventTarget {
       deviceKeyId: this.identity.deviceKeyId!,
       timestamp: Date.now(),
     });
+  }
+
+  // =========================================================================
+  // ONCE-PER-UPDATE PROFILE PICTURE & NAME SYNC
+  // =========================================================================
+
+  private getProfileAckStorageKey(familyId: string, memberId: string): string {
+    return `profile_sync_ack:${familyId}:${memberId}`;
+  }
+
+  public async updateOwnProfile(updates: {
+    firstName?: string;
+    lastName?: string;
+    avatarDataUrl?: string | null;
+  }): Promise<UserIdentity> {
+    if (!this.identity) {
+      throw new Error('Identity not initialized');
+    }
+
+    const nextFirstName =
+      updates.firstName !== undefined
+        ? updates.firstName.trim()
+        : this.identity.firstName;
+    const nextLastName =
+      updates.lastName !== undefined
+        ? updates.lastName.trim()
+        : this.identity.lastName;
+    if (!nextFirstName || !nextLastName) {
+      throw new Error('First and last name are required');
+    }
+
+    const nextAvatarDataUrl =
+      updates.avatarDataUrl === null
+        ? undefined
+        : updates.avatarDataUrl !== undefined
+          ? updates.avatarDataUrl || undefined
+          : this.identity.avatarDataUrl;
+
+    const now = Date.now();
+    const { avatarHash, profileDigest } = await computeProfileSyncDigest({
+      firstName: nextFirstName,
+      lastName: nextLastName,
+      avatarDataUrl: nextAvatarDataUrl,
+      profileUpdatedAt: now,
+    });
+
+    const updatedIdentity: UserIdentity = {
+      ...this.identity,
+      firstName: nextFirstName,
+      lastName: nextLastName,
+      avatarDataUrl: nextAvatarDataUrl,
+      avatarHash: avatarHash || undefined,
+      profileUpdatedAt: now,
+    };
+
+    this.identity = updatedIdentity;
+    this.saveIdentityFn(updatedIdentity);
+    this.dispatchEvent(
+      new CustomEvent('identity_updated', { detail: updatedIdentity })
+    );
+
+    if (this.activeFamily && this.activeSession) {
+      const frame = signProfileUpdateFrame({
+        familyId: this.activeFamily.familyId,
+        identity: updatedIdentity,
+        avatarHash,
+        profileDigest,
+        updatedAt: now,
+      });
+
+      const deliveries: Promise<void>[] = [];
+      for (const sess of this.verifiedByMemberId.values()) {
+        deliveries.push(
+          this.activeSession
+            .sendProfileSync(frame, { target: sess.ephemeralPeerId })
+            .catch(() => {})
+        );
+      }
+      await Promise.all(deliveries);
+    }
+
+    return updatedIdentity;
+  }
+
+  private async syncOwnProfileToPeerIfNeeded(
+    memberId: string,
+    ephemeralPeerId: string
+  ): Promise<void> {
+    if (!this.identity || !this.activeFamily || !this.activeSession) return;
+    if (!this.identity.avatarDataUrl && !this.identity.profileUpdatedAt) {
+      return;
+    }
+
+    const { avatarHash, profileDigest } = await computeProfileSyncDigest(
+      this.identity
+    );
+    const ackKey = this.getProfileAckStorageKey(
+      this.activeFamily.familyId,
+      memberId
+    );
+    const cachedAck = this.syncedProfileDigestByMember.get(memberId);
+    const persistedAck =
+      cachedAck ?? (await this.storage.getSetting<string>(ackKey));
+
+    if (persistedAck === profileDigest) {
+      this.syncedProfileDigestByMember.set(memberId, profileDigest);
+      return;
+    }
+
+    const frame = signProfileUpdateFrame({
+      familyId: this.activeFamily.familyId,
+      identity: this.identity,
+      avatarHash,
+      profileDigest,
+      updatedAt: this.identity.profileUpdatedAt ?? this.identity.created ?? Date.now(),
+    });
+    await this.activeSession
+      .sendProfileSync(frame, { target: ephemeralPeerId })
+      .catch(() => {});
+  }
+
+  private async handleIncomingProfileSync(
+    frame: ProfileSyncFrameWire,
+    peerId: string
+  ): Promise<void> {
+    if (!this.identity || !this.activeFamily || !this.activeSession) return;
+    const senderSession = this.verifiedByPeerId.get(peerId);
+    if (!senderSession) return;
+
+    const selfMemberId = this.getSelfMemberId();
+
+    if (frame.type === 'profile_ack') {
+      if (
+        !verifyProfileAckFrame({
+          frame,
+          expectedFamilyId: this.activeFamily.familyId,
+          expectedSelfMemberId: selfMemberId,
+          senderSession,
+        })
+      ) {
+        return;
+      }
+      const { profileDigest } = await computeProfileSyncDigest(this.identity);
+      if (frame.profileDigest === profileDigest) {
+        this.syncedProfileDigestByMember.set(
+          senderSession.memberId,
+          frame.profileDigest
+        );
+        await this.storage.setSetting(
+          this.getProfileAckStorageKey(
+            this.activeFamily.familyId,
+            senderSession.memberId
+          ),
+          frame.profileDigest
+        );
+      }
+      return;
+    }
+
+    if (
+      !verifyProfileUpdateFrame({
+        frame,
+        expectedFamilyId: this.activeFamily.familyId,
+        senderSession,
+      })
+    ) {
+      return;
+    }
+
+    const existing = this.resolveMemberRecord(senderSession.memberId);
+    if (existing) {
+      const prevUpdatedAt = existing.profileUpdatedAt ?? 0;
+      const shouldApply =
+        frame.updatedAt >= prevUpdatedAt ||
+        existing.avatarHash !== frame.avatarHash ||
+        existing.firstName !== frame.firstName ||
+        existing.lastName !== frame.lastName;
+
+      if (shouldApply) {
+        const nextAvatar = frame.avatarDataUrl || undefined;
+        const nextHash = frame.avatarHash || undefined;
+        const updatedMember: FamilyMember = {
+          ...existing,
+          firstName: frame.firstName || existing.firstName,
+          lastName: frame.lastName || existing.lastName,
+          avatarDataUrl: nextAvatar,
+          avatarHash: nextHash,
+          profileUpdatedAt: frame.updatedAt,
+        };
+        this.upsertMemberInMemory(updatedMember);
+        await this.storage.saveContact(updatedMember);
+        this.dispatchEvent(
+          new CustomEvent('member_updated', { detail: updatedMember })
+        );
+      }
+    }
+
+    const ack = signProfileAckFrame({
+      familyId: this.activeFamily.familyId,
+      senderIdentity: this.identity,
+      targetMemberId: senderSession.memberId,
+      profileDigest: frame.profileDigest,
+      updatedAt: frame.updatedAt,
+    });
+    await this.activeSession
+      .sendProfileSync(ack, { target: peerId })
+      .catch(() => {});
   }
 
   public async destroy(): Promise<void> {

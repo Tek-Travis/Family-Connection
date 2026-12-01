@@ -15,8 +15,7 @@ import {
   UserIdentity,
 } from '../types.ts';
 import {
-  INVITE_ALNUM_CHARS,
-  INVITE_SYMBOL_CHARS,
+  INVITE_ALPHA_CHARS,
   base64ToUint8Array,
   canonicalAuthenticatedOnboardingPayload,
   decryptE2EE,
@@ -899,42 +898,44 @@ export function checkOnboardingProofSignatureHelper(
   );
 }
 
-// --- Stage 2 Invite Input Formatting (Preserves Case & Invalid Characters) ---
+// --- Stage 2 Invite Input Formatting (Auto-Uppercase A-Z & Preserve Invalid Chars) ---
 
 function isInvitePayloadChar(ch: string): boolean {
-  return INVITE_ALNUM_CHARS.includes(ch) || INVITE_SYMBOL_CHARS.includes(ch);
+  return INVITE_ALPHA_CHARS.includes(ch);
 }
 
 /**
- * Formats typed or pasted XXXX-XXXX-XXXX-XXXX family invite input while:
- * - Preserving exact case sensitivity (never uppercasing or lowercasing)
- * - Never stripping or mutating invalid characters into a different valid-looking code
- * - Auto-inserting hyphens only when characters form valid un-hyphenated 4-char blocks
- *   or progressive typing on an already valid XXXX-... prefix.
+ * Formats typed or pasted XXXX-XXXX-XXXX-XXXX-XXXX family invite input while:
+ * - Auto-uppercasing ASCII lowercase letters (a-z -> A-Z)
+ * - Never stripping or mutating invalid characters (digits, symbols, spaces) into a different valid-looking code
+ * - Auto-inserting hyphens only when characters form valid un-hyphenated 4-letter A-Z blocks
+ *   or progressive typing on an already valid XXXX-... prefix (up to 20 letters / 24 chars).
  */
 export function formatInviteInputWithStage2Rules(val: string): string {
   if (typeof val !== 'string') return '';
 
-  // Un-hyphenated input <= 16 chars where every character is valid: auto-group by 4
-  if (!val.includes('-')) {
-    if (val.length > 0 && val.length <= 16) {
+  const upper = val.replace(/[a-z]/g, (ch) => ch.toUpperCase());
+
+  // Un-hyphenated input <= 20 chars where every character is A-Z: auto-group by 4
+  if (!upper.includes('-')) {
+    if (upper.length > 0 && upper.length <= 20) {
       let allValid = true;
-      for (const ch of val) {
+      for (const ch of upper) {
         if (!isInvitePayloadChar(ch)) {
           allValid = false;
           break;
         }
       }
       if (allValid) {
-        return val.match(/.{1,4}/g)?.join('-') ?? val;
+        return upper.match(/.{1,4}/g)?.join('-') ?? upper;
       }
     }
-    return val;
+    return upper;
   }
 
-  // Progressive typing after an already auto-dashed valid 4-char block prefix (e.g. "K7#m-Q2v!R" -> "K7#m-Q2v!-R")
-  const parts = val.split('-');
-  if (parts.length >= 2 && parts.length <= 4) {
+  // Progressive typing or partial hyphenated paste across 2..5 blocks (e.g. "ABCD-EFGH-I" or "ABCD-EFGHI")
+  const parts = upper.split('-');
+  if (parts.length >= 2 && parts.length <= 5) {
     const prefixValid = parts
       .slice(0, -1)
       .every(
@@ -946,14 +947,15 @@ export function formatInviteInputWithStage2Rules(val: string): string {
       tail.length >= 5 &&
       Array.from(tail).every((ch) => isInvitePayloadChar(ch));
     const totalPayloadLen = parts.reduce((acc, g) => acc + g.length, 0);
-    if (prefixValid && tailValid && totalPayloadLen <= 16) {
-      const rebuilt = `${parts.slice(0, -1).join('-')}-${tail.slice(0, 4)}-${tail.slice(4)}`;
-      return rebuilt.slice(0, 19);
+    if (prefixValid && tailValid && totalPayloadLen <= 20) {
+      const groupedTail = tail.match(/.{1,4}/g)?.join('-') ?? tail;
+      const rebuilt = `${parts.slice(0, -1).join('-')}-${groupedTail}`;
+      return rebuilt.slice(0, 24);
     }
   }
 
-  // Preserve verbatim (including any invalid chars, wrong casing, wrong dash positions) so validator rejects explicitly
-  return val;
+  // Preserve verbatim (after uppercasing a-z) so invalid chars or wrong dash positions are rejected explicitly
+  return upper;
 }
 
 // --- Signed 1:1 WebRTC Call Signaling Protocol ---
@@ -1072,3 +1074,214 @@ export function verifyCallSignalingFrame(params: {
   );
 }
 
+// --- Signed Once-Per-Update Profile Picture & Name Sync Protocol ---
+
+export interface ProfileUpdateWire {
+  v: 1;
+  type: 'profile_update';
+  familyId: string;
+  memberId: string;
+  deviceKeyId: string;
+  firstName: string;
+  lastName: string;
+  avatarDataUrl: string;
+  avatarHash: string;
+  profileDigest: string;
+  updatedAt: number;
+  signature: string;
+}
+
+export interface ProfileAckWire {
+  v: 1;
+  type: 'profile_ack';
+  familyId: string;
+  senderMemberId: string;
+  senderDeviceKeyId: string;
+  targetMemberId: string;
+  profileDigest: string;
+  updatedAt: number;
+  signature: string;
+}
+
+export type ProfileSyncFrameWire = ProfileUpdateWire | ProfileAckWire;
+
+export async function computeProfileSyncDigest(identity: {
+  firstName: string;
+  lastName: string;
+  avatarDataUrl?: string;
+  avatarHash?: string;
+  profileUpdatedAt?: number;
+}): Promise<{ avatarHash: string; profileDigest: string }> {
+  const avatarDataUrl = identity.avatarDataUrl || '';
+  const avatarHash = avatarDataUrl
+    ? identity.avatarHash || (await sha256Hex(avatarDataUrl))
+    : '';
+  const profileDigest = await sha256Hex(
+    JSON.stringify({
+      firstName: identity.firstName.trim(),
+      lastName: identity.lastName.trim(),
+      avatarHash,
+      profileUpdatedAt: identity.profileUpdatedAt ?? 0,
+    })
+  );
+  return { avatarHash, profileDigest };
+}
+
+function canonicalProfileUpdatePayload(
+  frame: Omit<ProfileUpdateWire, 'signature'>
+): string {
+  return JSON.stringify({
+    v: 1,
+    type: 'profile_update',
+    familyId: frame.familyId,
+    memberId: frame.memberId,
+    deviceKeyId: frame.deviceKeyId,
+    firstName: frame.firstName,
+    lastName: frame.lastName,
+    avatarDataUrl: frame.avatarDataUrl,
+    avatarHash: frame.avatarHash,
+    profileDigest: frame.profileDigest,
+    updatedAt: frame.updatedAt,
+  });
+}
+
+function canonicalProfileAckPayload(
+  frame: Omit<ProfileAckWire, 'signature'>
+): string {
+  return JSON.stringify({
+    v: 1,
+    type: 'profile_ack',
+    familyId: frame.familyId,
+    senderMemberId: frame.senderMemberId,
+    senderDeviceKeyId: frame.senderDeviceKeyId,
+    targetMemberId: frame.targetMemberId,
+    profileDigest: frame.profileDigest,
+    updatedAt: frame.updatedAt,
+  });
+}
+
+export function signProfileUpdateFrame(params: {
+  familyId: string;
+  identity: UserIdentity;
+  avatarHash: string;
+  profileDigest: string;
+  updatedAt: number;
+}): ProfileUpdateWire {
+  const { familyId, identity, avatarHash, profileDigest, updatedAt } = params;
+  const memberId = identity.memberId || identity.identityHash;
+  if (!identity.deviceKeyId || !identity.deviceSignSecretKey) {
+    throw new Error('Per-device signing credential missing for profile sync');
+  }
+  const unsigned: Omit<ProfileUpdateWire, 'signature'> = {
+    v: 1,
+    type: 'profile_update',
+    familyId,
+    memberId,
+    deviceKeyId: identity.deviceKeyId,
+    firstName: identity.firstName.trim(),
+    lastName: identity.lastName.trim(),
+    avatarDataUrl: identity.avatarDataUrl || '',
+    avatarHash,
+    profileDigest,
+    updatedAt,
+  };
+  return {
+    ...unsigned,
+    signature: signDetachedString(
+      canonicalProfileUpdatePayload(unsigned),
+      identity.deviceSignSecretKey
+    ),
+  };
+}
+
+export function verifyProfileUpdateFrame(params: {
+  frame: ProfileUpdateWire;
+  expectedFamilyId: string;
+  senderSession: VerifiedPeerSession;
+}): boolean {
+  const { frame, expectedFamilyId, senderSession } = params;
+  if (
+    !frame ||
+    frame.v !== 1 ||
+    frame.type !== 'profile_update' ||
+    frame.familyId !== expectedFamilyId ||
+    frame.memberId !== senderSession.memberId ||
+    frame.deviceKeyId !== senderSession.deviceKeyId ||
+    typeof frame.firstName !== 'string' ||
+    typeof frame.lastName !== 'string' ||
+    typeof frame.avatarDataUrl !== 'string' ||
+    frame.avatarDataUrl.length > 200_000
+  ) {
+    return false;
+  }
+  if (
+    frame.avatarDataUrl &&
+    !frame.avatarDataUrl.startsWith('data:image/')
+  ) {
+    return false;
+  }
+  return verifyDetachedString(
+    canonicalProfileUpdatePayload(frame),
+    frame.signature,
+    senderSession.deviceSignPublicKey
+  );
+}
+
+export function signProfileAckFrame(params: {
+  familyId: string;
+  senderIdentity: UserIdentity;
+  targetMemberId: string;
+  profileDigest: string;
+  updatedAt: number;
+}): ProfileAckWire {
+  const { familyId, senderIdentity, targetMemberId, profileDigest, updatedAt } =
+    params;
+  const senderMemberId =
+    senderIdentity.memberId || senderIdentity.identityHash;
+  if (!senderIdentity.deviceKeyId || !senderIdentity.deviceSignSecretKey) {
+    throw new Error('Per-device signing credential missing for profile ack');
+  }
+  const unsigned: Omit<ProfileAckWire, 'signature'> = {
+    v: 1,
+    type: 'profile_ack',
+    familyId,
+    senderMemberId,
+    senderDeviceKeyId: senderIdentity.deviceKeyId,
+    targetMemberId,
+    profileDigest,
+    updatedAt,
+  };
+  return {
+    ...unsigned,
+    signature: signDetachedString(
+      canonicalProfileAckPayload(unsigned),
+      senderIdentity.deviceSignSecretKey
+    ),
+  };
+}
+
+export function verifyProfileAckFrame(params: {
+  frame: ProfileAckWire;
+  expectedFamilyId: string;
+  expectedSelfMemberId: string;
+  senderSession: VerifiedPeerSession;
+}): boolean {
+  const { frame, expectedFamilyId, expectedSelfMemberId, senderSession } =
+    params;
+  if (
+    !frame ||
+    frame.v !== 1 ||
+    frame.type !== 'profile_ack' ||
+    frame.familyId !== expectedFamilyId ||
+    frame.targetMemberId !== expectedSelfMemberId ||
+    frame.senderMemberId !== senderSession.memberId ||
+    frame.senderDeviceKeyId !== senderSession.deviceKeyId
+  ) {
+    return false;
+  }
+  return verifyDetachedString(
+    canonicalProfileAckPayload(frame),
+    frame.signature,
+    senderSession.deviceSignPublicKey
+  );
+}

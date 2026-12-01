@@ -9,6 +9,8 @@ import { ArrowLeft, Send, Users, Shield, Check, CheckCheck, Clock } from 'lucide
 import { UserIdentity, ChatMessage, FamilyMember } from '../types.ts';
 import { storageManager } from '../storage/indexedDB.ts';
 import { chitchatterFamilyBridge as connectionManager } from '../networking/chitchatterFamilyBridge.ts';
+import { Avatar } from './Avatar.tsx';
+import { playMessage } from '../services/soundEffects.ts';
 
 interface GroupChatScreenProps {
   myIdentity: UserIdentity;
@@ -50,11 +52,22 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
 
     const handleGroupMsg = (e: Event) => {
       const custom = e as CustomEvent<ChatMessage>;
-      if (custom.detail && custom.detail.chatId === 'global') {
+      const msg = custom.detail;
+      if (msg && msg.chatId === 'global') {
+        let isNew = false;
         setMessages((prev) => {
-          if (prev.some((m) => m.id === custom.detail.id)) return prev;
-          return [...prev, custom.detail];
+          if (prev.some((m) => m.id === msg.id)) return prev;
+          isNew = true;
+          return [...prev, msg];
         });
+        if (
+          isNew &&
+          !connectionManager.isSelfId(msg.senderId) &&
+          typeof document !== 'undefined' &&
+          document.visibilityState === 'visible'
+        ) {
+          playMessage('received');
+        }
         scrollToBottom();
       }
     };
@@ -67,6 +80,7 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
     connectionManager.addEventListener('group_state_change', handlePresence);
     connectionManager.addEventListener('presence_change', handlePresence);
     connectionManager.addEventListener('member_added', handlePresence);
+    connectionManager.addEventListener('member_updated', handlePresence);
 
     const interval = setInterval(updatePresenceAndPeers, 3000);
 
@@ -75,6 +89,7 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
       connectionManager.removeEventListener('group_state_change', handlePresence);
       connectionManager.removeEventListener('presence_change', handlePresence);
       connectionManager.removeEventListener('member_added', handlePresence);
+      connectionManager.removeEventListener('member_updated', handlePresence);
       clearInterval(interval);
     };
   }, [familyMembers, myIdentity.identityHash, myIdentity.memberId]);
@@ -97,6 +112,7 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
 
     try {
       const sentMsg = await connectionManager.sendGroupMessage('global', text);
+      playMessage('sent');
       setMessages((prev) => {
         if (prev.some((m) => m.id === sentMsg.id)) return prev;
         return [...prev, sentMsg];
@@ -111,22 +127,21 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
     }
   };
 
-  const getMemberName = (senderId: string): string => {
-    if (connectionManager.isSelfId(senderId)) return 'You';
-    const member = familyMembers.find((m) =>
-      connectionManager.isSameMember(m.memberId || m.identityHash, senderId)
+  const getMemberRecord = (senderId: string): FamilyMember | undefined => {
+    return (
+      familyMembers.find((m) =>
+        connectionManager.isSameMember(m.memberId || m.identityHash, senderId)
+      ) ||
+      connectionManager
+        .getMembers()
+        .find((m) => connectionManager.isSameMember(m.memberId || m.identityHash, senderId))
     );
-    return member ? `${member.firstName} ${member.lastName}` : 'Family Member';
   };
 
-  const getMemberInitial = (senderId: string): string => {
-    if (connectionManager.isSelfId(senderId)) {
-      return myIdentity.firstName.substring(0, 1).toUpperCase();
-    }
-    const member = familyMembers.find((m) =>
-      connectionManager.isSameMember(m.memberId || m.identityHash, senderId)
-    );
-    return member ? member.firstName.substring(0, 1).toUpperCase() : '?';
+  const getMemberName = (senderId: string): string => {
+    if (connectionManager.isSelfId(senderId)) return 'You';
+    const member = getMemberRecord(senderId);
+    return member ? `${member.firstName} ${member.lastName}` : 'Family Member';
   };
 
   return (
@@ -175,7 +190,7 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
       {/* Message Feed */}
       <main className="flex-1 overflow-y-auto p-4 space-y-4 max-w-2xl w-full mx-auto">
         <div className="text-center py-2">
-          <span className="text-[10px] font-bold uppercase tracking-widest px-3 py-1 rounded-full bg-black/20 border border-white/10 opacity-70">
+          <span className="text-[10px] font-bold uppercase tracking-widest px-3 py-1 rounded-full bg-black/20 coal-card border border-white/10 opacity-70">
             Decentralized GossipSub Mesh • fm:group:global
           </span>
         </div>
@@ -191,6 +206,7 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
         ) : (
           messages.map((msg) => {
             const isMe = connectionManager.isSelfId(msg.senderId);
+            const senderMember = isMe ? undefined : getMemberRecord(msg.senderId);
 
             return (
               <motion.div
@@ -201,16 +217,16 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
                   isMe ? 'ml-auto flex-row-reverse' : ''
                 }`}
               >
-                {/* Avatar Initial */}
-                <div
-                  className="w-9 h-9 rounded-full flex items-center justify-center font-bold text-sm shrink-0 border border-white/20 shadow-sm"
+                {/* Sender Profile Picture */}
+                <Avatar
+                  name={isMe ? myIdentity.firstName : senderMember?.firstName || '?'}
+                  avatarDataUrl={isMe ? myIdentity.avatarDataUrl : senderMember?.avatarDataUrl}
+                  className="w-9 h-9 text-sm border border-white/20"
                   style={{
                     backgroundColor: isMe ? 'rgba(var(--text-color), 0.2)' : 'rgba(0,0,0,0.3)',
                     color: 'rgb(var(--text-color))',
                   }}
-                >
-                  {getMemberInitial(msg.senderId)}
-                </div>
+                />
 
                 {/* Message Bubble */}
                 <div className={`space-y-1 ${isMe ? 'items-end' : 'items-start'}`}>
@@ -221,7 +237,7 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
                   )}
 
                   <div
-                    className={`p-3.5 px-4 rounded-3xl shadow-md ${
+                    className={`p-3.5 px-4 rounded-3xl ${
                       isMe ? 'rounded-tr-sm chat-bubble-me' : 'rounded-tl-sm chat-bubble-other'
                     }`}
                   >
@@ -265,7 +281,7 @@ export const GroupChatScreen: React.FC<GroupChatScreenProps> = ({
       >
         <div className="max-w-2xl mx-auto flex items-center gap-2">
           <input
-            className="flex-1 bg-black/25 border-2 border-white/20 rounded-full py-3.5 px-5 text-base placeholder:opacity-40 focus:outline-none focus:border-white/50 transition-colors"
+            className="flex-1 bg-black/25 coal-card border-2 border-white/20 rounded-full py-3.5 px-5 text-base placeholder:opacity-40 focus:outline-none focus:border-white/50 transition-colors"
             placeholder="Broadcast to family..."
             type="text"
             value={inputText}

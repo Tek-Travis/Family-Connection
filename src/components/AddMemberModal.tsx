@@ -45,7 +45,7 @@ export const AddMemberModal: React.FC<AddMemberModalProps> = ({ myIdentity, onCl
 
     if (!validateSharedInviteCode(cleanCode)) {
       notificationManager.show(
-        'Invalid invite code format (expected XXXX-XXXX-XXXX-XXXX with 3 alphanumeric + 1 symbol per block)',
+        'Invalid invite code format (expected XXXX-XXXX-XXXX-XXXX-XXXX using A–Z letters only)',
         'error'
       );
       return;
@@ -100,11 +100,14 @@ export const AddMemberModal: React.FC<AddMemberModalProps> = ({ myIdentity, onCl
         <div className="space-y-3 mb-6">
           <div className="relative">
             <input
-              className="w-full bg-black/25 border-2 border-white/20 rounded-2xl py-3.5 px-4 text-center font-mono text-xl tracking-widest placeholder:opacity-30 focus:outline-none focus:border-white/60 transition-colors"
-              placeholder="XXXX-XXXX-XXXX-XXXX"
+              className="w-full bg-black/25 coal-card border-2 border-white/20 rounded-2xl py-3.5 px-3 text-center font-mono text-base sm:text-lg tracking-wider placeholder:opacity-30 focus:outline-none focus:border-white/60 transition-colors"
+              placeholder="XXXX-XXXX-XXXX-XXXX-XXXX"
               value={inviteInput}
               onChange={(e) => handleFormatInput(e.target.value)}
-              maxLength={24}
+              maxLength={29}
+              autoCapitalize="characters"
+              autoCorrect="off"
+              spellCheck={false}
             />
           </div>
 
@@ -163,7 +166,7 @@ export const AddMemberModal: React.FC<AddMemberModalProps> = ({ myIdentity, onCl
         </div>
 
         {/* User's own invite code */}
-        <div className="bg-black/20 p-4 rounded-2xl border border-white/15 text-left mb-4">
+        <div className="bg-black/20 coal-card p-4 rounded-2xl border border-white/15 text-left mb-4">
           <div className="flex items-center justify-between mb-1">
             <span className="text-[10px] font-bold uppercase tracking-widest opacity-60">
               Your Family Invite Code
@@ -180,13 +183,13 @@ export const AddMemberModal: React.FC<AddMemberModalProps> = ({ myIdentity, onCl
           {showQR ? (
             <div className="flex flex-col items-center justify-center py-2">
               <QRCodeSVG value={myIdentity.inviteCode} size={160} />
-              <p className="text-xs font-mono font-bold mt-2 opacity-80 tracking-widest">
+              <p className="text-xs font-mono font-bold mt-2 opacity-80 tracking-wider break-all">
                 {myIdentity.inviteCode}
               </p>
             </div>
           ) : (
-            <div className="flex items-center justify-between mt-1">
-              <p className="text-lg font-mono font-bold tracking-wider">
+            <div className="flex items-center justify-between gap-2 mt-1">
+              <p className="text-sm sm:text-base font-mono font-bold tracking-wider break-all">
                 {myIdentity.inviteCode}
               </p>
               <button

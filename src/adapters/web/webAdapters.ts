@@ -63,7 +63,7 @@ export interface WebPlatformAdapterOptions {
 }
 
 /**
- * Builds Chitchatter PlatformAdapters wired into Family Connection's IndexedDB storage,
+ * Builds Family Connection PlatformAdapters wired into IndexedDB storage,
  * encrypted FileTransfer service, Web Audio chime, and redacted diagnostic logger.
  */
 export function createWebPlatformAdapters(

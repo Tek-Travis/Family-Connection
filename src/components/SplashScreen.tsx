@@ -6,7 +6,7 @@
 import React, { useEffect } from 'react';
 import { motion } from 'motion/react';
 import { Lock } from 'lucide-react';
-import { SplashEmblem } from './Illustrations.tsx';
+import { BrandLogo } from './BrandLogo.tsx';
 
 interface SplashScreenProps {
   onFinish: () => void;
@@ -27,7 +27,7 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onFinish }) => {
       exit={{ opacity: 0, x: -20 }}
       transition={{ duration: 0.3 }}
       onClick={onFinish}
-      className="w-full h-screen flex flex-col items-center justify-between p-8 text-center cursor-pointer select-none"
+      className="w-full h-screen flex flex-col items-center justify-between p-6 sm:p-8 text-center cursor-pointer select-none overflow-hidden"
       style={{ backgroundColor: 'var(--bg-color)', color: 'rgb(var(--text-color))' }}
     >
       <div className="h-6" />
@@ -37,13 +37,9 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ onFinish }) => {
         initial={{ scale: 0.9, opacity: 0 }}
         animate={{ scale: 1, opacity: 1 }}
         transition={{ delay: 0.15, duration: 0.4 }}
-        className="space-y-4 flex flex-col items-center"
+        className="space-y-4 flex flex-col items-center w-full max-w-md px-2"
       >
-        <SplashEmblem className="w-40 h-40 filter drop-shadow-xl" />
-
-        <h1 className="text-4xl font-bold font-display tracking-tight mt-2">
-          Family Connection
-        </h1>
+        <BrandLogo variant="splash" />
 
         <p className="text-lg font-medium opacity-90 max-w-xs leading-snug">
           Your Private and Secure Family Space.

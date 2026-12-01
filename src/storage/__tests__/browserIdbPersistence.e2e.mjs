@@ -275,7 +275,7 @@ async function runRealBrowserStage2Tests() {
         status: 'delivered',
       });
 
-      const archiveJson = await sm.exportMigrationBundle('BrowserPass!2026', clara);
+      const archiveJson = await sm.exportMigrationBundle('482910', clara);
       return {
         archiveJson,
         claraSecrets: [
@@ -313,12 +313,12 @@ async function runRealBrowserStage2Tests() {
 
       let wrongPassRejected = false;
       try {
-        await sm.importMigrationBundle('WrongBrowserPass', archiveJson, 'replace_device');
+        await sm.importMigrationBundle('999999', archiveJson, 'replace_device');
       } catch {
         wrongPassRejected = true;
       }
 
-      const res = await sm.importMigrationBundle('BrowserPass!2026', archiveJson, 'replace_device');
+      const res = await sm.importMigrationBundle('482910', archiveJson, 'replace_device');
       const activeAfterImport = await sm.getActiveFamilyConfig();
       const hasValidated = await sm.hasValidatedFamilyAuthority(activeAfterImport.familyId);
       return { wrongPassRejected, res, hasValidated };
