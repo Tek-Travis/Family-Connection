@@ -263,6 +263,50 @@ describe('Audio Settings, Sound Synthesis & Vibration Routing', () => {
     silenceIncomingCallRingtone('call-1');
     expect(vibrateMock).toHaveBeenLastCalledWith(0);
   });
+
+  it('plays identical chime ringtone for outgoing and incoming calls and keeps outgoing silent without vibrating in Vibrate Only mode', () => {
+    updateAudioSettings({ callsVolume: 75, vibrateOnly: false });
+
+    syncIncomingCallRingtone({
+      callId: 'call-out-1',
+      direction: 'outgoing',
+      state: 'ringing_outgoing',
+    });
+    expect(mockAudioCtx.createdOscillators).toHaveLength(3);
+    expect(vibrateMock).not.toHaveBeenCalled();
+
+    // Switching live to Vibrate Only stops outgoing audio without triggering ring vibration
+    updateAudioSettings({ vibrateOnly: true });
+    expect(vibrateMock).not.toHaveBeenCalled();
+    silenceIncomingCallRingtone('call-out-1');
+
+    // Outgoing and incoming calls generate the exact same 3-note chime oscillators
+    updateAudioSettings({ callsVolume: 75, vibrateOnly: false });
+    syncIncomingCallRingtone({
+      callId: 'call-out-2',
+      direction: 'outgoing',
+      state: 'ringing_outgoing',
+    });
+    expect(mockAudioCtx.createdOscillators).toHaveLength(6);
+    syncIncomingCallRingtone({
+      callId: 'call-out-2',
+      direction: 'outgoing',
+      state: 'connected',
+    });
+
+    syncIncomingCallRingtone({
+      callId: 'call-in-1',
+      direction: 'incoming',
+      state: 'ringing_incoming',
+    });
+    expect(mockAudioCtx.createdOscillators).toHaveLength(9);
+    expect(
+      mockAudioCtx.createdOscillators.slice(3, 6).map((o) => o.frequency.value)
+    ).toEqual(
+      mockAudioCtx.createdOscillators.slice(6, 9).map((o) => o.frequency.value)
+    );
+    silenceIncomingCallRingtone('call-in-1');
+  });
 });
 
 describe('Live P2P Network Diagnostics Snapshot', () => {

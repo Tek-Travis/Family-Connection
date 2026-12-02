@@ -31,6 +31,7 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let vibrateTimer: ReturnType<typeof setTimeout> | null = null;
 let vibrationActive = false;
 let ringingCallId: string | null = null;
+let ringingDirection: 'incoming' | 'outgoing' | null = null;
 let silencedCallId: string | null = null;
 let generation = 0;
 let unsubscribeSettings: (() => void) | null = null;
@@ -75,7 +76,12 @@ function stopAllPlayback(): void {
 }
 
 function beginVibrationPattern(): void {
-  if (!ringingCallId || ringingCallId === silencedCallId || vibrateTimer !== null) {
+  if (
+    ringingDirection !== 'incoming' ||
+    !ringingCallId ||
+    ringingCallId === silencedCallId ||
+    vibrateTimer !== null
+  ) {
     return;
   }
 
@@ -86,6 +92,7 @@ function beginVibrationPattern(): void {
     if (
       token !== generation ||
       !settings.vibrateOnly ||
+      ringingDirection !== 'incoming' ||
       !ringingCallId ||
       ringingCallId === silencedCallId
     ) {
@@ -120,7 +127,21 @@ function beginAudioPattern(): void {
   }
 
   const ctx = getOrCreateAudioContext();
-  if (!ctx || ctx.state !== 'running') {
+  if (!ctx) {
+    return;
+  }
+  if (ctx.state === 'suspended') {
+    void ctx
+      .resume()
+      .then(() => {
+        if (ringingCallId && ringingCallId !== silencedCallId) {
+          beginAudioPattern();
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+  if (ctx.state !== 'running') {
     return;
   }
 
@@ -185,7 +206,11 @@ function syncRingPatternForSettings(settings: AudioSettings = getAudioSettings()
 
   if (settings.vibrateOnly) {
     stopAudioPlayback();
-    beginVibrationPattern();
+    if (ringingDirection === 'incoming') {
+      beginVibrationPattern();
+    } else {
+      stopVibrationLoop();
+    }
     return;
   }
 
@@ -218,23 +243,33 @@ export async function unlockIncomingCallRingtone(): Promise<void> {
 export function syncIncomingCallRingtone(call: RingtoneCall | null): void {
   ensureSettingsSubscription();
 
-  if (
-    !call ||
-    call.direction !== 'incoming' ||
-    call.state !== 'ringing_incoming'
-  ) {
+  const isIncomingRing =
+    Boolean(call) &&
+    call!.direction === 'incoming' &&
+    call!.state === 'ringing_incoming';
+  const isOutgoingRing =
+    Boolean(call) &&
+    call!.direction === 'outgoing' &&
+    call!.state === 'ringing_outgoing';
+
+  if (!call || (!isIncomingRing && !isOutgoingRing)) {
     ringingCallId = null;
+    ringingDirection = null;
     stopAllPlayback();
     return;
   }
 
-  if (ringingCallId !== call.callId) {
+  const nextDirection: 'incoming' | 'outgoing' = isIncomingRing ? 'incoming' : 'outgoing';
+  if (ringingCallId !== call.callId || ringingDirection !== nextDirection) {
     stopAllPlayback();
     ringingCallId = call.callId;
+    ringingDirection = nextDirection;
   }
 
   syncRingPatternForSettings();
 }
+
+export const syncCallRingtone = syncIncomingCallRingtone;
 
 export function silenceIncomingCallRingtone(callId: string): void {
   silencedCallId = callId;
@@ -246,6 +281,7 @@ export function silenceIncomingCallRingtone(callId: string): void {
 
 export function disposeIncomingCallRingtone(): void {
   ringingCallId = null;
+  ringingDirection = null;
   silencedCallId = null;
   stopAllPlayback();
 

@@ -90,6 +90,11 @@ export interface PeerTransport {
   onPeerLeave: (peerHookType: PeerHookType, fn: PeerLeaveHandler) => void
   getPeers: () => string[]
   getPeerConnectionTypes: () => Promise<Record<string, PeerConnectionType>>
+  replaceTrack?: (
+    kind: 'audio' | 'video',
+    newTrack: MediaStreamTrack | null,
+    targetPeerIds?: string[]
+  ) => Promise<void>
   leaveRoom: () => void
   flush: () => void
 }

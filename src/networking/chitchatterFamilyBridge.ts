@@ -31,6 +31,8 @@ import {
   FamilyGroupConfig,
   FamilyMember,
   GroupMeetingState,
+  MAX_MEDIA_FILE_BYTES,
+  MediaBlobRecord,
   MessageStatus,
   PeerPresence,
   PeerSessionBinding,
@@ -62,6 +64,8 @@ import {
   CallSignalingFrameWire,
   DirectDeliveryAckWire,
   JoinInviteRequestWire,
+  MediaChunkRequestWire,
+  MediaChunkWire,
   OnboardingOfferWire,
   OnboardingPermanentAuthReqWire,
   OnboardingPermanentAuthResWire,
@@ -74,12 +78,17 @@ import {
   computeProfileSyncDigest,
   decryptGroupEnvelope,
   encryptGroupEnvelope,
+  openDirectMediaChunk,
+  openGroupMediaChunk,
   openOnboardingOffer,
+  sealDirectMediaChunk,
+  sealGroupMediaChunk,
   sealOnboardingOffer,
   signCallSignalingFrame,
   signDeliveryAck,
   signDirectEnvelope,
   signJoinInviteRequest,
+  signMediaChunkRequest,
   signPeerSessionBinding,
   signProfileAckFrame,
   signProfileUpdateFrame,
@@ -87,6 +96,7 @@ import {
   verifyCallSignalingFrame,
   verifyDeliveryAck,
   verifyJoinInviteRequest,
+  verifyMediaChunkRequest,
   verifyPeerSessionBinding,
   verifyProfileAckFrame,
   verifyProfileUpdateFrame,
@@ -103,6 +113,19 @@ const ACTION_PERM_AUTH = 'fc_auth' as unknown as PeerAction; // g.fc_auth (9)
 const ACTION_DM_E2EE = 'fc_e2ee' as unknown as PeerAction; // dm.fc_e2ee (10)
 const ACTION_DM_ACK = 'fc_ack' as unknown as PeerAction; // dm.fc_ack (9)
 const ACTION_CALL_SIG = 'fc_call' as unknown as PeerAction; // dm.fc_call (10)
+const ACTION_MEDIA_CHUNK = 'fc_mc' as unknown as PeerAction; // g.fc_mc (7) / dm.fc_mc (8)
+const ACTION_MEDIA_REQ = 'fc_mr' as unknown as PeerAction; // g.fc_mr (7) / dm.fc_mr (8)
+const MEDIA_CHUNK_BYTES = 48 * 1024;
+
+export class ActiveVerifiedFamilyOverwriteError extends Error {
+  public readonly code = 'ACTIVE_FAMILY_EXISTS';
+  constructor(
+    message = 'Active verified family already exists; cannot silently overwrite active family'
+  ) {
+    super(message);
+    this.name = 'ActiveVerifiedFamilyOverwriteError';
+  }
+}
 
 function makeTypedAction<T>(
   transport: PeerTransport,
@@ -163,6 +186,7 @@ export interface ActiveCallSession {
   state: CallState;
   muted: boolean;
   videoEnabled: boolean;
+  facingMode?: 'user' | 'environment';
   errorReason?: string;
   startedAt: number;
   connectedAt?: number;
@@ -227,6 +251,22 @@ interface ActiveRoomSession {
   ) => Promise<void>;
   sendProfileSync: (
     data: ProfileSyncFrameWire,
+    opts?: { target?: string }
+  ) => Promise<void>;
+  sendGroupMediaChunk: (
+    data: MediaChunkWire,
+    opts?: { target?: string }
+  ) => Promise<void>;
+  sendDirectMediaChunk: (
+    data: MediaChunkWire,
+    opts?: { target?: string }
+  ) => Promise<void>;
+  sendGroupMediaReq: (
+    data: MediaChunkRequestWire,
+    opts?: { target?: string }
+  ) => Promise<void>;
+  sendDirectMediaReq: (
+    data: MediaChunkRequestWire,
     opts?: { target?: string }
   ) => Promise<void>;
 }
@@ -294,6 +334,24 @@ export class ChitchatterFamilyBridge extends EventTarget {
   private seenMessageIds = new Set<string>();
   private flushingMembers = new Set<string>();
   private syncedProfileDigestByMember = new Map<string, string>();
+  private incomingMediaBuffers = new Map<
+    string,
+    {
+      attachmentId: string;
+      messageId: string;
+      chatScope: 'group' | 'direct';
+      chatId: string;
+      senderMemberId: string;
+      mimeType: string;
+      fileName: string;
+      totalSize: number;
+      totalChunks: number;
+      receivedChunks: Map<number, Uint8Array>;
+      lastEmittedPercent: number;
+      createdAt: number;
+    }
+  >();
+  private requestedAttachmentIds = new Set<string>();
 
   // Presence & UI compatibility state
   private appPowerState: AppPresenceState = 'ONLINE';
@@ -904,6 +962,30 @@ export class ChitchatterFamilyBridge extends EventTarget {
         ACTION_PROFILE_SYNC,
         ActionNamespace.GROUP
       );
+    const [sendGroupMediaChunk, onGroupMediaChunk, , offGroupMediaChunk] =
+      makeTypedAction<MediaChunkWire>(
+        transport,
+        ACTION_MEDIA_CHUNK,
+        ActionNamespace.GROUP
+      );
+    const [sendDirectMediaChunk, onDirectMediaChunk, , offDirectMediaChunk] =
+      makeTypedAction<MediaChunkWire>(
+        transport,
+        ACTION_MEDIA_CHUNK,
+        ActionNamespace.DIRECT_MESSAGE
+      );
+    const [sendGroupMediaReq, onGroupMediaReq, , offGroupMediaReq] =
+      makeTypedAction<MediaChunkRequestWire>(
+        transport,
+        ACTION_MEDIA_REQ,
+        ActionNamespace.GROUP
+      );
+    const [sendDirectMediaReq, onDirectMediaReq, , offDirectMediaReq] =
+      makeTypedAction<MediaChunkRequestWire>(
+        transport,
+        ACTION_MEDIA_REQ,
+        ActionNamespace.DIRECT_MESSAGE
+      );
 
     const session: ActiveRoomSession = {
       roomId: fam.familyRoomId,
@@ -919,6 +1001,10 @@ export class ChitchatterFamilyBridge extends EventTarget {
         offDirectAck,
         offCallSig,
         offProfileSync,
+        offGroupMediaChunk,
+        offDirectMediaChunk,
+        offGroupMediaReq,
+        offDirectMediaReq,
       ],
       sendBind: (d, opts) => sendBind(d, opts),
       sendSnap: (d, opts) => sendSnap(d, opts),
@@ -929,6 +1015,10 @@ export class ChitchatterFamilyBridge extends EventTarget {
       sendDirectAck: (d, opts) => sendDirectAck(d, opts),
       sendCallSig: (d, opts) => sendCallSig(d, opts),
       sendProfileSync: (d, opts) => sendProfileSync(d, opts),
+      sendGroupMediaChunk: (d, opts) => sendGroupMediaChunk(d, opts),
+      sendDirectMediaChunk: (d, opts) => sendDirectMediaChunk(d, opts),
+      sendGroupMediaReq: (d, opts) => sendGroupMediaReq(d, opts),
+      sendDirectMediaReq: (d, opts) => sendDirectMediaReq(d, opts),
     };
 
     this.activeSession = session;
@@ -999,6 +1089,34 @@ export class ChitchatterFamilyBridge extends EventTarget {
       this.runAsyncSafe(
         'handleIncomingProfileSync',
         this.handleIncomingProfileSync(frame, peerId)
+      );
+    });
+
+    onGroupMediaChunk((frame, { peerId }) => {
+      this.runAsyncSafe(
+        'handleIncomingMediaChunk',
+        this.handleIncomingMediaChunk(frame, peerId)
+      );
+    });
+
+    onDirectMediaChunk((frame, { peerId }) => {
+      this.runAsyncSafe(
+        'handleIncomingMediaChunk',
+        this.handleIncomingMediaChunk(frame, peerId)
+      );
+    });
+
+    onGroupMediaReq((frame, { peerId }) => {
+      this.runAsyncSafe(
+        'handleIncomingMediaRequest',
+        this.handleIncomingMediaRequest(frame, peerId)
+      );
+    });
+
+    onDirectMediaReq((frame, { peerId }) => {
+      this.runAsyncSafe(
+        'handleIncomingMediaRequest',
+        this.handleIncomingMediaRequest(frame, peerId)
       );
     });
 
@@ -1830,8 +1948,11 @@ export class ChitchatterFamilyBridge extends EventTarget {
    * invite rendezvous -> InviteAuthorizationCert -> pendingAdoptions -> permanent room auth ->
    * AuthenticatedOnboardingProof -> finalizePendingAdoption -> rendezvous cleanup.
    */
-  public searchAndJoinByCode(inviteCode: string): void {
-    void this.joinFamilyByInviteCode(inviteCode).catch((err) => {
+  public searchAndJoinByCode(
+    inviteCode: string,
+    options?: { allowOverwriteActiveFamily?: boolean }
+  ): void {
+    void this.joinFamilyByInviteCode(inviteCode, options).catch((err) => {
       const reason =
         err instanceof Error ? err.message : 'Family onboarding failed';
       this.dispatchEvent(
@@ -1840,7 +1961,39 @@ export class ChitchatterFamilyBridge extends EventTarget {
     });
   }
 
-  public async joinFamilyByInviteCode(rawInviteCode: string): Promise<FamilyGroupConfig> {
+  public hasOtherFamilyMembers(): boolean {
+    for (const m of this.members.values()) {
+      if (
+        !this.isSelfId(m.memberId) &&
+        !this.isSelfId(m.identityHash) &&
+        m.status !== 'removed' &&
+        m.status !== 'left'
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public getOtherMembersCount(): number {
+    let count = 0;
+    for (const m of this.members.values()) {
+      if (
+        !this.isSelfId(m.memberId) &&
+        !this.isSelfId(m.identityHash) &&
+        m.status !== 'removed' &&
+        m.status !== 'left'
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  public async joinFamilyByInviteCode(
+    rawInviteCode: string,
+    options?: { allowOverwriteActiveFamily?: boolean }
+  ): Promise<FamilyGroupConfig> {
     if (!this.identity || !this.rsaPublicKey || !this.rsaPrivateKey) {
       throw new Error('Identity not initialized');
     }
@@ -1855,11 +2008,11 @@ export class ChitchatterFamilyBridge extends EventTarget {
     if (
       this.activeFamily &&
       !this.activeFamily.isUnusedDefault &&
-      this.activeFamily.authorityState === 'verified_current'
+      this.activeFamily.authorityState === 'verified_current' &&
+      this.hasOtherFamilyMembers() &&
+      !options?.allowOverwriteActiveFamily
     ) {
-      throw new Error(
-        'Active verified family already exists; cannot silently overwrite active family'
-      );
+      throw new ActiveVerifiedFamilyOverwriteError();
     }
 
     const previousFamily = this.activeFamily;
@@ -2480,9 +2633,485 @@ export class ChitchatterFamilyBridge extends EventTarget {
           await this.storage.updateMessageStatus(canonical, msg.id, 'sent');
         }
         this.notifyStatus(msg.id, 'sent');
+        if (msg.attachmentId) {
+          const blobRec = await this.storage.getMediaBlob(msg.attachmentId);
+          if (blobRec) {
+            void this.streamDirectBlobToPeer(msg, blobRec, verifiedPeer).catch(() => {});
+          }
+        }
       }
     } finally {
       this.flushingMembers.delete(canonical);
+    }
+  }
+
+  // =========================================================================
+  // ENCRYPTED CHUNKED MEDIA / FILE ATTACHMENTS (UP TO 250 MB)
+  // =========================================================================
+
+  private emitMediaProgress(detail: {
+    messageId: string;
+    attachmentId: string;
+    chatId: string;
+    progress: number;
+  }): void {
+    this.dispatchEvent(new CustomEvent('media_transfer_progress', { detail }));
+  }
+
+  public async sendGroupAttachment(
+    groupId: string,
+    file: Blob,
+    options?: { fileName?: string; thumbnailDataUrl?: string }
+  ): Promise<ChatMessage> {
+    if (!this.identity || !this.activeFamily || !this.activeSession) {
+      throw new Error('Bridge session not initialized');
+    }
+    const mimeType = file.type || 'image/jpeg';
+    if (!mimeType.startsWith('image/')) {
+      throw new Error('Family Group chat supports image pictures only');
+    }
+    if (file.size <= 0 || file.size > MAX_MEDIA_FILE_BYTES) {
+      throw new Error('Picture exceeds the 250 MB limit');
+    }
+
+    const selfMemberId = this.identity.memberId || this.identity.identityHash;
+    this.lamportClock += 1;
+    const messageId = `grp-${crypto.randomUUID()}`;
+    const attachmentId = `att-${crypto.randomUUID()}`;
+    const fileName =
+      options?.fileName ||
+      ('name' in file && typeof (file as File).name === 'string'
+        ? (file as File).name
+        : `picture-${Date.now()}.jpg`);
+
+    const blobRecord: MediaBlobRecord = {
+      attachmentId,
+      mimeType,
+      fileName,
+      fileSize: file.size,
+      blob: file,
+      createdAt: Date.now(),
+    };
+    await this.storage.saveMediaBlob(blobRecord);
+
+    const msg: ChatMessage = {
+      id: messageId,
+      chatId: groupId,
+      senderId: selfMemberId,
+      senderName: `${this.identity.firstName} ${this.identity.lastName}`.trim(),
+      content: '',
+      timestamp: Date.now(),
+      lamportClock: this.lamportClock,
+      epoch: this.activeFamily.epoch,
+      status: 'sent',
+      encrypted: true,
+      mediaType: 'image',
+      mediaUrl: options?.thumbnailDataUrl,
+      mediaMimeType: mimeType,
+      fileName,
+      fileSize: file.size,
+      attachmentId,
+      transferProgress: 0,
+    };
+
+    await this.storage.addMessage(groupId, msg);
+    this.seenMessageIds.add(msg.id);
+
+    const envelope = await encryptGroupEnvelope({
+      familyConfig: this.activeFamily,
+      identity: this.identity,
+      message: msg,
+    });
+    const serialized = JSON.stringify(envelope);
+    if (serialized.length <= messageCharacterSizeLimit) {
+      await this.activeSession.room.sendMessage(serialized);
+    } else {
+      await this.activeSession.sendLargeGroup(envelope);
+    }
+
+    void this.streamGroupBlobToPeers(msg, blobRecord).catch((err) => {
+      this.adapters.logger.warn(
+        'Group media chunk stream failed',
+        err instanceof Error ? err : new Error(String(err))
+      );
+    });
+
+    return msg;
+  }
+
+  public async sendDirectAttachment(
+    recipientHash: string,
+    file: Blob,
+    options?: { fileName?: string; thumbnailDataUrl?: string }
+  ): Promise<ChatMessage> {
+    if (!this.identity || !this.activeFamily) {
+      throw new Error('Bridge session not initialized');
+    }
+    if (file.size <= 0 || file.size > MAX_MEDIA_FILE_BYTES) {
+      throw new Error('File exceeds the 250 MB limit');
+    }
+
+    let recipient = this.resolveMemberRecord(recipientHash);
+    if (!recipient) {
+      const contacts = await this.storage.getContacts();
+      recipient = contacts.find(
+        (c) => c.identityHash === recipientHash || c.memberId === recipientHash
+      );
+      if (recipient) this.upsertMemberInMemory(recipient);
+    }
+    if (!recipient) {
+      throw new Error('Recipient not in family registry');
+    }
+
+    const mimeType = file.type || 'application/octet-stream';
+    const isImage = mimeType.startsWith('image/');
+    const selfMemberId = this.identity.memberId || this.identity.identityHash;
+    this.lamportClock += 1;
+
+    const recipientMemberId = recipient.memberId || recipient.identityHash;
+    const messageId = `priv-${crypto.randomUUID()}`;
+    const attachmentId = `att-${crypto.randomUUID()}`;
+    const fileName =
+      options?.fileName ||
+      ('name' in file && typeof (file as File).name === 'string'
+        ? (file as File).name
+        : `attachment-${Date.now()}`);
+
+    const blobRecord: MediaBlobRecord = {
+      attachmentId,
+      mimeType,
+      fileName,
+      fileSize: file.size,
+      blob: file,
+      createdAt: Date.now(),
+    };
+    await this.storage.saveMediaBlob(blobRecord);
+
+    const msg: ChatMessage = {
+      id: messageId,
+      chatId: recipientMemberId,
+      senderId: selfMemberId,
+      senderName: `${this.identity.firstName} ${this.identity.lastName}`.trim(),
+      content: '',
+      timestamp: Date.now(),
+      lamportClock: this.lamportClock,
+      epoch: this.activeFamily.epoch,
+      status: 'queued',
+      encrypted: true,
+      mediaType: isImage ? 'image' : 'file',
+      mediaUrl: isImage ? options?.thumbnailDataUrl : undefined,
+      mediaMimeType: mimeType,
+      fileName,
+      fileSize: file.size,
+      attachmentId,
+      transferProgress: 0,
+    };
+
+    await this.storage.addMessage(recipientMemberId, msg);
+    this.seenMessageIds.add(msg.id);
+    await this.storage.enqueueOfflineMessage(msg);
+
+    const verifiedPeer = this.verifiedByMemberId.get(recipientMemberId);
+    if (verifiedPeer && this.activeSession) {
+      const envelope = signDirectEnvelope({
+        familyId: this.activeFamily.familyId,
+        message: msg,
+        senderIdentity: this.identity,
+        recipientSession: verifiedPeer,
+      });
+      await this.activeSession.sendDirectE2EE(envelope, {
+        target: verifiedPeer.ephemeralPeerId,
+      });
+      msg.status = 'sent';
+      await this.storage.updateMessageStatus(recipientMemberId, msg.id, 'sent');
+      this.notifyStatus(msg.id, 'sent');
+
+      void this.streamDirectBlobToPeer(msg, blobRecord, verifiedPeer).catch((err) => {
+        this.adapters.logger.warn(
+          'Direct media chunk stream failed',
+          err instanceof Error ? err : new Error(String(err))
+        );
+      });
+    } else {
+      this.emitMediaProgress({
+        messageId,
+        attachmentId,
+        chatId: recipientMemberId,
+        progress: 100,
+      });
+    }
+
+    return msg;
+  }
+
+  public async requestAttachmentIfMissing(msg: ChatMessage): Promise<boolean> {
+    if (!msg.attachmentId || !this.identity || !this.activeFamily || !this.activeSession) {
+      return false;
+    }
+    const existing = await this.storage.getMediaBlob(msg.attachmentId);
+    if (existing) return true;
+    if (this.requestedAttachmentIds.has(msg.attachmentId)) return false;
+
+    const isGroup = msg.chatId === 'global';
+    const selfId = this.getSelfMemberId();
+    if (this.isSameMember(msg.senderId, selfId)) {
+      return false;
+    }
+
+    const senderPeer = this.verifiedByMemberId.get(
+      this.resolveCanonicalMemberId(msg.senderId)
+    );
+    const req = signMediaChunkRequest({
+      familyId: this.activeFamily.familyId,
+      chatScope: isGroup ? 'group' : 'direct',
+      messageId: msg.id,
+      attachmentId: msg.attachmentId,
+      identity: this.identity,
+      targetMemberId: msg.senderId,
+    });
+    this.requestedAttachmentIds.add(msg.attachmentId);
+    setTimeout(() => this.requestedAttachmentIds.delete(msg.attachmentId!), 15_000);
+
+    if (isGroup) {
+      await this.activeSession
+        .sendGroupMediaReq(req, senderPeer ? { target: senderPeer.ephemeralPeerId } : undefined)
+        .catch(() => {});
+    } else if (senderPeer) {
+      await this.activeSession
+        .sendDirectMediaReq(req, { target: senderPeer.ephemeralPeerId })
+        .catch(() => {});
+    }
+    return false;
+  }
+
+  private async streamGroupBlobToPeers(
+    msg: ChatMessage,
+    blobRecord: MediaBlobRecord,
+    targetPeerId?: string
+  ): Promise<void> {
+    if (!this.identity || !this.activeFamily || !this.activeSession) return;
+    const totalSize = blobRecord.blob.size;
+    const totalChunks = Math.max(1, Math.ceil(totalSize / MEDIA_CHUNK_BYTES));
+    let lastPercent = -1;
+
+    for (let i = 0; i < totalChunks; i++) {
+      if (!this.activeSession || this.destroyed) return;
+      const start = i * MEDIA_CHUNK_BYTES;
+      const end = Math.min(totalSize, start + MEDIA_CHUNK_BYTES);
+      const buffer = await blobRecord.blob.slice(start, end).arrayBuffer();
+      const frame = await sealGroupMediaChunk({
+        familyConfig: this.activeFamily,
+        identity: this.identity,
+        messageId: msg.id,
+        attachmentId: blobRecord.attachmentId,
+        mimeType: blobRecord.mimeType,
+        fileName: blobRecord.fileName,
+        totalSize,
+        chunkIndex: i,
+        totalChunks,
+        chunkBytes: new Uint8Array(buffer),
+      });
+      await this.activeSession.sendGroupMediaChunk(
+        frame,
+        targetPeerId ? { target: targetPeerId } : undefined
+      );
+
+      const percent = Math.round(((i + 1) / totalChunks) * 100);
+      if (percent === 100 || percent - lastPercent >= 5) {
+        lastPercent = percent;
+        this.emitMediaProgress({
+          messageId: msg.id,
+          attachmentId: blobRecord.attachmentId,
+          chatId: msg.chatId,
+          progress: percent,
+        });
+      }
+      if (i % 8 === 7) {
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+    }
+  }
+
+  private async streamDirectBlobToPeer(
+    msg: ChatMessage,
+    blobRecord: MediaBlobRecord,
+    recipientSession: VerifiedPeerSession
+  ): Promise<void> {
+    if (!this.identity || !this.activeFamily || !this.activeSession) return;
+    const totalSize = blobRecord.blob.size;
+    const totalChunks = Math.max(1, Math.ceil(totalSize / MEDIA_CHUNK_BYTES));
+    let lastPercent = -1;
+
+    for (let i = 0; i < totalChunks; i++) {
+      if (!this.activeSession || this.destroyed) return;
+      const start = i * MEDIA_CHUNK_BYTES;
+      const end = Math.min(totalSize, start + MEDIA_CHUNK_BYTES);
+      const buffer = await blobRecord.blob.slice(start, end).arrayBuffer();
+      const frame = await sealDirectMediaChunk({
+        familyId: this.activeFamily.familyId,
+        senderIdentity: this.identity,
+        recipientSession,
+        messageId: msg.id,
+        attachmentId: blobRecord.attachmentId,
+        mimeType: blobRecord.mimeType,
+        fileName: blobRecord.fileName,
+        totalSize,
+        chunkIndex: i,
+        totalChunks,
+        chunkBytes: new Uint8Array(buffer),
+      });
+      await this.activeSession.sendDirectMediaChunk(frame, {
+        target: recipientSession.ephemeralPeerId,
+      });
+
+      const percent = Math.round(((i + 1) / totalChunks) * 100);
+      if (percent === 100 || percent - lastPercent >= 5) {
+        lastPercent = percent;
+        this.emitMediaProgress({
+          messageId: msg.id,
+          attachmentId: blobRecord.attachmentId,
+          chatId: msg.chatId,
+          progress: percent,
+        });
+      }
+      if (i % 8 === 7) {
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+    }
+  }
+
+  private async handleIncomingMediaChunk(
+    frame: MediaChunkWire,
+    peerId: string
+  ): Promise<void> {
+    if (!this.identity || !this.activeFamily) return;
+    const senderSession = this.verifiedByPeerId.get(peerId);
+    if (!senderSession) return;
+    if (this.isBlocked(senderSession.memberId)) return;
+
+    const alreadyStored = await this.storage.getMediaBlob(frame.attachmentId);
+    if (alreadyStored) return;
+
+    const plaintext =
+      frame.chatScope === 'group'
+        ? await openGroupMediaChunk({
+            frame,
+            familyConfig: this.activeFamily,
+            senderSession,
+          })
+        : await openDirectMediaChunk({
+            frame,
+            expectedFamilyId: this.activeFamily.familyId,
+            recipientIdentity: this.identity,
+            senderSession,
+          });
+    if (!plaintext) return;
+
+    const chatId = frame.chatScope === 'group' ? 'global' : senderSession.memberId;
+    let buf = this.incomingMediaBuffers.get(frame.attachmentId);
+    if (!buf) {
+      buf = {
+        attachmentId: frame.attachmentId,
+        messageId: frame.messageId,
+        chatScope: frame.chatScope,
+        chatId,
+        senderMemberId: senderSession.memberId,
+        mimeType: frame.mimeType || 'application/octet-stream',
+        fileName: frame.fileName || 'attachment',
+        totalSize: frame.totalSize,
+        totalChunks: frame.totalChunks,
+        receivedChunks: new Map(),
+        lastEmittedPercent: -1,
+        createdAt: Date.now(),
+      };
+      this.incomingMediaBuffers.set(frame.attachmentId, buf);
+    }
+
+    if (!buf.receivedChunks.has(frame.chunkIndex)) {
+      buf.receivedChunks.set(frame.chunkIndex, plaintext);
+    }
+
+    const percent = Math.round((buf.receivedChunks.size / buf.totalChunks) * 100);
+    if (percent === 100 || percent - buf.lastEmittedPercent >= 5) {
+      buf.lastEmittedPercent = percent;
+      this.emitMediaProgress({
+        messageId: buf.messageId,
+        attachmentId: buf.attachmentId,
+        chatId: buf.chatId,
+        progress: percent,
+      });
+    }
+
+    if (buf.receivedChunks.size === buf.totalChunks) {
+      const orderedParts: BlobPart[] = [];
+      for (let i = 0; i < buf.totalChunks; i++) {
+        const part = buf.receivedChunks.get(i);
+        if (!part) return;
+        orderedParts.push(new Uint8Array(part));
+      }
+      const assembledBlob = new Blob(orderedParts, { type: buf.mimeType });
+      this.incomingMediaBuffers.delete(frame.attachmentId);
+      this.requestedAttachmentIds.delete(frame.attachmentId);
+
+      await this.storage.saveMediaBlob({
+        attachmentId: buf.attachmentId,
+        mimeType: buf.mimeType,
+        fileName: buf.fileName,
+        fileSize: assembledBlob.size,
+        blob: assembledBlob,
+        createdAt: Date.now(),
+      });
+
+      this.dispatchEvent(
+        new CustomEvent('media_attachment_ready', {
+          detail: {
+            messageId: buf.messageId,
+            attachmentId: buf.attachmentId,
+            chatId: buf.chatId,
+          },
+        })
+      );
+    }
+  }
+
+  private async handleIncomingMediaRequest(
+    frame: MediaChunkRequestWire,
+    peerId: string
+  ): Promise<void> {
+    if (!this.identity || !this.activeFamily || !this.activeSession) return;
+    const senderSession = this.verifiedByPeerId.get(peerId);
+    if (!senderSession) return;
+    if (
+      !verifyMediaChunkRequest({
+        frame,
+        expectedFamilyId: this.activeFamily.familyId,
+        senderSession,
+      })
+    ) {
+      return;
+    }
+
+    const blobRec = await this.storage.getMediaBlob(frame.attachmentId);
+    if (!blobRec) return;
+
+    const dummyMsg: ChatMessage = {
+      id: frame.messageId,
+      chatId: frame.chatScope === 'group' ? 'global' : senderSession.memberId,
+      senderId: this.getSelfMemberId(),
+      senderName: `${this.identity.firstName} ${this.identity.lastName}`.trim(),
+      content: '',
+      timestamp: Date.now(),
+      status: 'sent',
+      attachmentId: blobRec.attachmentId,
+      fileName: blobRec.fileName,
+      fileSize: blobRec.fileSize,
+      mediaMimeType: blobRec.mimeType,
+    };
+
+    if (frame.chatScope === 'group') {
+      await this.streamGroupBlobToPeers(dummyMsg, blobRec, peerId);
+    } else {
+      await this.streamDirectBlobToPeer(dummyMsg, blobRec, senderSession);
     }
   }
 
@@ -2531,12 +3160,30 @@ export class ChitchatterFamilyBridge extends EventTarget {
     const storageKey = existing?.identityHash || identityOrMemberId;
     this.members.delete(canonical);
     if (existing?.identityHash) this.members.delete(existing.identityHash);
+    if (existing?.memberId) this.members.delete(existing.memberId);
     await this.storage.removeContact(storageKey);
+    if (existing?.memberId && existing.memberId !== storageKey) {
+      await this.storage.removeContact(existing.memberId);
+    }
 
     const sess = this.verifiedByMemberId.get(canonical);
     if (sess) {
       this.dropPeerSession(sess.ephemeralPeerId);
     }
+
+    if (
+      !this.hasOtherFamilyMembers() &&
+      this.activeFamily &&
+      !this.activeFamily.isUnusedDefault
+    ) {
+      this.activeFamily = {
+        ...this.activeFamily,
+        isUnusedDefault: true,
+        updatedAt: Date.now(),
+      };
+      await this.storage.saveFamilyConfig(this.activeFamily);
+    }
+
     this.dispatchEvent(new CustomEvent('member_removed', { detail: canonical }));
   }
 
@@ -2875,6 +3522,7 @@ export class ChitchatterFamilyBridge extends EventTarget {
       state: 'ringing_outgoing',
       muted: false,
       videoEnabled: mediaType === 'video',
+      facingMode: mediaType === 'video' ? 'user' : undefined,
       startedAt: Date.now(),
       targetEphemeralPeerId: verifiedPeer.ephemeralPeerId,
     };
@@ -3028,6 +3676,102 @@ export class ChitchatterFamilyBridge extends EventTarget {
     return videoEnabled;
   }
 
+  public async switchCamera(): Promise<'user' | 'environment'> {
+    const call = this.activeCall;
+    if (!call || call.mediaType !== 'video' || !this.localStream) {
+      throw new Error('No active video call camera stream to switch');
+    }
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
+    ) {
+      throw new Error('Camera switching is not supported in this browser');
+    }
+
+    const currentFacing: 'user' | 'environment' = call.facingMode ?? 'user';
+    const nextFacing: 'user' | 'environment' =
+      currentFacing === 'user' ? 'environment' : 'user';
+
+    const oldVideoTracks = this.localStream.getVideoTracks();
+    const currentDeviceId = oldVideoTracks[0]?.getSettings?.()?.deviceId;
+
+    let replacementStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: nextFacing } },
+      audio: false,
+    });
+    let nextTrack = replacementStream.getVideoTracks()[0];
+    if (!nextTrack) {
+      throw new Error('No replacement camera track available');
+    }
+
+    // Desktop / some Android WebViews ignore `facingMode` and pick the same deviceId.
+    // Fall back to cycling enumerated videoinput devices when available.
+    const nextDeviceId = nextTrack.getSettings?.()?.deviceId;
+    if (
+      currentDeviceId &&
+      nextDeviceId === currentDeviceId &&
+      typeof navigator.mediaDevices.enumerateDevices === 'function'
+    ) {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+        if (videoInputs.length > 1) {
+          const curIdx = videoInputs.findIndex((d) => d.deviceId === currentDeviceId);
+          const candidate =
+            videoInputs[(curIdx + 1) % videoInputs.length] ?? videoInputs[0];
+          if (candidate && candidate.deviceId && candidate.deviceId !== currentDeviceId) {
+            nextTrack.stop();
+            replacementStream = await navigator.mediaDevices.getUserMedia({
+              video: { deviceId: { exact: candidate.deviceId } },
+              audio: false,
+            });
+            const cycledTrack = replacementStream.getVideoTracks()[0];
+            if (cycledTrack) {
+              nextTrack = cycledTrack;
+            }
+          }
+        }
+      } catch {
+        // Keep the initial replacement track if enumerateDevices is restricted
+      }
+    }
+
+    nextTrack.enabled = call.videoEnabled;
+
+    const targetPeerId = call.targetEphemeralPeerId;
+    const transport = this.activeSession?.transport;
+    if (transport?.replaceTrack) {
+      await transport.replaceTrack(
+        'video',
+        nextTrack,
+        targetPeerId ? [targetPeerId] : undefined
+      );
+    }
+
+    for (const oldTrack of oldVideoTracks) {
+      try {
+        this.localStream.removeTrack(oldTrack);
+      } catch {
+        // Ignore if stream does not implement removeTrack
+      }
+      try {
+        oldTrack.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+    try {
+      this.localStream.addTrack(nextTrack);
+    } catch {
+      // Ignore if mock stream lacks addTrack
+    }
+
+    call.facingMode = nextFacing;
+    this.emitCallState(this.getActiveCall()!);
+    return nextFacing;
+  }
+
   private async handleIncomingCallSignal(
     frame: CallSignalingFrameWire,
     peerId: string
@@ -3084,6 +3828,7 @@ export class ChitchatterFamilyBridge extends EventTarget {
         state: 'ringing_incoming',
         muted: false,
         videoEnabled: frame.mediaType === 'video',
+        facingMode: frame.mediaType === 'video' ? 'user' : undefined,
         startedAt: Date.now(),
         targetEphemeralPeerId: peerId,
       };

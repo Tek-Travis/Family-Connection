@@ -10,6 +10,7 @@ import {
   FamilyMember,
   ImportMigrationMode,
   ImportMigrationResult,
+  MediaBlobRecord,
   MessageStatus,
   MigrationCheckpointEntry,
   PendingAdoptionRecord,
@@ -29,7 +30,7 @@ import {
   verifySnapshotAuthorityChainFromAnchor,
 } from '../crypto/cryptoUtils.ts';
 
-export const DB_VERSION = 3;
+export const DB_VERSION = 4;
 
 function getDbName(): string {
   if (isDevMode() && typeof sessionStorage !== 'undefined') {
@@ -119,6 +120,11 @@ export function applyNonDestructiveSchemaUpgrade(
   if (!db.objectStoreNames.contains('pendingAdoptions')) {
     db.createObjectStore('pendingAdoptions', { keyPath: 'adoptionId' });
   }
+
+  // v4 additive store — binary Blob attachments (up to 250 MB per file)
+  if (!db.objectStoreNames.contains('mediaBlobs')) {
+    db.createObjectStore('mediaBlobs', { keyPath: 'attachmentId' });
+  }
 }
 
 export class StorageManager {
@@ -134,6 +140,7 @@ export class StorageManager {
   private seenNonceCache = new Set<string>();
   private checkpointCache = new Map<string, MigrationCheckpointEntry>();
   private pendingAdoptionCache = new Map<string, PendingAdoptionRecord>();
+  private mediaBlobCache = new Map<string, MediaBlobRecord>();
   private isInitialized = false;
 
   constructor(options?: { idbFactory?: IDBFactory | null }) {
@@ -152,6 +159,7 @@ export class StorageManager {
     this.seenNonceCache.clear();
     this.checkpointCache.clear();
     this.pendingAdoptionCache.clear();
+    this.mediaBlobCache.clear();
     this.isInitialized = false;
   }
 
@@ -1452,6 +1460,53 @@ export class StorageManager {
       importedMessages: messagesToWrite.length,
       importedSnapshots: snapshotsToWrite.length,
     };
+  }
+
+  // --- Binary Media Blob Store (Up to 250 MB per File) ---
+
+  public async saveMediaBlob(record: MediaBlobRecord): Promise<void> {
+    const db = await this.getDb();
+    if (db) {
+      await this.runTransaction(db, ['mediaBlobs'], (tx) => {
+        tx.objectStore('mediaBlobs').put(record);
+      });
+    }
+    this.mediaBlobCache.set(record.attachmentId, record);
+  }
+
+  public async getMediaBlob(
+    attachmentId: string
+  ): Promise<MediaBlobRecord | null> {
+    const cached = this.mediaBlobCache.get(attachmentId);
+    if (cached) return cached;
+
+    const db = await this.getDb();
+    if (!db) return null;
+
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(['mediaBlobs'], 'readonly');
+        const req = tx.objectStore('mediaBlobs').get(attachmentId);
+        req.onsuccess = () => {
+          const hit = (req.result as MediaBlobRecord) ?? null;
+          if (hit) this.mediaBlobCache.set(attachmentId, hit);
+          resolve(hit);
+        };
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  public async deleteMediaBlob(attachmentId: string): Promise<void> {
+    const db = await this.getDb();
+    if (db) {
+      await this.runTransaction(db, ['mediaBlobs'], (tx) => {
+        tx.objectStore('mediaBlobs').delete(attachmentId);
+      });
+    }
+    this.mediaBlobCache.delete(attachmentId);
   }
 }
 

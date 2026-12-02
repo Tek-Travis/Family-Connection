@@ -403,8 +403,8 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     ).rejects.toThrow('Revoked device or removed member cannot mint');
   });
 
-  it('performs non-destructive v2 -> v3 upgrade on populated IDB preserving legacy records across reload & isolates production localStorage vs dev sessionStorage', async () => {
-    expect(DB_VERSION).toBe(3);
+  it('performs non-destructive v2 -> v4 upgrade on populated IDB preserving legacy records across reload, persists mediaBlobs, & isolates production localStorage vs dev sessionStorage', async () => {
+    expect(DB_VERSION).toBe(4);
 
     // Production identity persists in localStorage across sessionStorage loss; DevMode stays isolated
     const prodUser = await createNewIdentity('Prod', 'User');
@@ -510,6 +510,14 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     const fam = await createDefaultFamilyConfig(upgradedId);
     await sm1.saveFamilyConfig(fam);
     await sm1.markNonceSeen(fam.familyId, 'nonce-abc');
+    await sm1.saveMediaBlob({
+      attachmentId: 'att-v4-test',
+      mimeType: 'image/png',
+      fileName: 'family-photo.png',
+      fileSize: 4,
+      blob: new Blob([new Uint8Array([1, 2, 3, 4])], { type: 'image/png' }),
+      createdAt: Date.now(),
+    });
 
     const smReloaded = new StorageManager({ idbFactory });
     await smReloaded.init();
@@ -518,6 +526,12 @@ describe('Stage 2 — Invite Format, Moderator-Device Authority, Adoption Valida
     expect((await smReloaded.getActiveFamilyConfig())?.familyId).toBe(fam.familyId);
     expect(await smReloaded.hasSeenNonce(fam.familyId, 'nonce-abc')).toBe(true);
     expect(await smReloaded.getSetting<string>('ui_theme')).toBe('theme-earthy-2');
+
+    const restoredBlob = await smReloaded.getMediaBlob('att-v4-test');
+    expect(restoredBlob?.fileName).toBe('family-photo.png');
+    expect(restoredBlob?.mimeType).toBe('image/png');
+    await smReloaded.deleteMediaBlob('att-v4-test');
+    expect(await smReloaded.getMediaBlob('att-v4-test')).toBeNull();
   });
 
   it('enforces the trust-promotion boundary on pendingAdoptions, rejecting unauthenticated, stale, wrong-family, revoked, and malformed records while preserving active family', async () => {

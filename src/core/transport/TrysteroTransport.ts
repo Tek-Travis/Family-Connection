@@ -323,4 +323,34 @@ export class TrysteroTransport implements PeerTransport {
   removeStream: Room['removeStream'] = (stream, options) => {
     return this.room.removeStream(stream, options)
   }
+
+  replaceTrack = async (
+    kind: 'audio' | 'video',
+    newTrack: MediaStreamTrack | null,
+    targetPeerIds?: string[]
+  ): Promise<void> => {
+    const peers = this.room.getPeers()
+    const entries = targetPeerIds
+      ? targetPeerIds
+          .filter((id) => Boolean(peers[id]))
+          .map((id) => [id, peers[id]] as const)
+      : Object.entries(peers)
+
+    await Promise.all(
+      entries.map(async ([, rtcPeerConnection]) => {
+        const senders = rtcPeerConnection.getSenders()
+        const sender = senders.find(
+          (s) =>
+            s.track?.kind === kind ||
+            (!s.track &&
+              rtcPeerConnection
+                .getTransceivers()
+                .some((t) => t.sender === s && t.receiver.track?.kind === kind))
+        )
+        if (sender) {
+          await sender.replaceTrack(newTrack)
+        }
+      })
+    )
+  }
 }

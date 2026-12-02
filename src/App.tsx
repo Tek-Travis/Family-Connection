@@ -160,7 +160,13 @@ export default function App() {
     const onDirectMsg = (e: Event) => {
       const custom = e as CustomEvent<ChatMessage>;
       const msg = custom.detail;
-      if (!msg.content) return; // Ignore internal delivery-ACK status frames
+      const hasAttachment = Boolean(
+        msg.attachmentId ||
+          msg.mediaUrl ||
+          msg.mediaType === 'image' ||
+          msg.mediaType === 'file'
+      );
+      if (!msg.content && !hasAttachment) return; // Ignore internal delivery-ACK status frames
       if (connectionManager.isSelfId(msg.senderId)) return;
       const selectedPeerId = selectedPeer?.memberId || selectedPeer?.identityHash;
       const isAppBackground =
@@ -183,11 +189,16 @@ export default function App() {
             .find((m) =>
               connectionManager.isSameMember(m.memberId || m.identityHash, msg.senderId)
             );
+        const previewText = msg.content
+          ? `${msg.content.slice(0, 32)}${msg.content.length > 32 ? '...' : ''}`
+          : msg.mediaType === 'image'
+          ? 'Shared a picture'
+          : msg.fileName
+          ? `Shared file: ${msg.fileName}`
+          : 'Sent an attachment';
 
         notificationManager.show(
-          `💬 ${msg.senderName || sender?.firstName || 'Family'}: "${msg.content.slice(0, 32)}${
-            msg.content.length > 32 ? '...' : ''
-          }"`,
+          `💬 ${msg.senderName || sender?.firstName || 'Family'}: "${previewText}"`,
           'info',
           sender ? () => handleOpenPrivateChat(sender) : undefined,
           sender ? 'Open Chat' : undefined
@@ -207,10 +218,11 @@ export default function App() {
         playNotification();
       }
       if (!isViewingGroupChat) {
+        const previewText = msg.content
+          ? `${msg.content.slice(0, 25)}${msg.content.length > 25 ? '...' : ''}`
+          : 'Shared a picture';
         notificationManager.show(
-          `👥 Family Group: ${msg.senderName}: "${msg.content.slice(0, 25)}${
-            msg.content.length > 25 ? '...' : ''
-          }"`,
+          `👥 Family Group: ${msg.senderName}: "${previewText}"`,
           'info',
           () => setCurrentScreen('group-chat'),
           'Open Group'
@@ -295,6 +307,8 @@ export default function App() {
   };
 
   const handleStartCallFromList = (peer: FamilyMember, type: 'voice' | 'video') => {
+    void unlockAudioEngine();
+    void unlockIncomingCallRingtone();
     const peerId = peer.memberId || peer.identityHash;
     setSelectedPeer(peer);
     setPendingCallRequest({ peerId, type, nonce: Date.now() });

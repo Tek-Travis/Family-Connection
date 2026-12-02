@@ -74,6 +74,17 @@ export type MessageStatus =
   | 'delivered'
   | 'failed';
 
+export const MAX_MEDIA_FILE_BYTES = 250 * 1024 * 1024; // 250 MB per file
+
+export interface MediaBlobRecord {
+  attachmentId: string;
+  mimeType: string;
+  fileName: string;
+  fileSize: number;
+  blob: Blob;
+  createdAt: number;
+}
+
 export interface ChatMessage {
   id: string;
   chatId: string; // 'global' or peer's identityHash
@@ -83,13 +94,15 @@ export interface ChatMessage {
   timestamp: number;
   status: MessageStatus;
   encrypted?: boolean;
-  mediaType?: 'text' | 'image' | 'voice_note';
+  mediaType?: 'text' | 'image' | 'file' | 'voice_note';
+  attachmentId?: string;
   mediaUrl?: string;
   lamportClock?: number;
   epoch?: number;
   mediaMimeType?: string;
   fileName?: string;
   fileSize?: number;
+  transferProgress?: number;
   isOnboardingContext?: boolean;
   failureReason?: string;
 }

@@ -9,7 +9,10 @@ import { X, Copy, Check, QrCode, Search, UserCheck } from 'lucide-react';
 import { UserIdentity } from '../types.ts';
 import { QRCodeSVG } from './Illustrations.tsx';
 import { notificationManager } from './NotificationContainer.tsx';
-import { chitchatterFamilyBridge as connectionManager } from '../networking/chitchatterFamilyBridge.ts';
+import {
+  ActiveVerifiedFamilyOverwriteError,
+  chitchatterFamilyBridge as connectionManager,
+} from '../networking/chitchatterFamilyBridge.ts';
 import { validateSharedInviteCode } from '../crypto/cryptoUtils.ts';
 import { formatInviteInputWithStage2Rules } from '../networking/familyProtocol.ts';
 
@@ -23,6 +26,7 @@ export const AddMemberModal: React.FC<AddMemberModalProps> = ({ myIdentity, onCl
   const [copied, setCopied] = useState(false);
   const [showQR, setShowQR] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
+  const [pendingOverwriteCode, setPendingOverwriteCode] = useState<string | null>(null);
 
   const handleCopyCode = async () => {
     try {
@@ -36,11 +40,15 @@ export const AddMemberModal: React.FC<AddMemberModalProps> = ({ myIdentity, onCl
   };
 
   const handleFormatInput = (val: string) => {
+    setPendingOverwriteCode(null);
     setInviteInput(formatInviteInputWithStage2Rules(val));
   };
 
-  const handleAdd = async () => {
-    const cleanCode = inviteInput.trim();
+  const handleAdd = async (allowOverwriteActiveFamily = false) => {
+    const cleanCode = (pendingOverwriteCode && allowOverwriteActiveFamily
+      ? pendingOverwriteCode
+      : inviteInput
+    ).trim();
     if (!cleanCode) return;
 
     if (!validateSharedInviteCode(cleanCode)) {
@@ -60,11 +68,24 @@ export const AddMemberModal: React.FC<AddMemberModalProps> = ({ myIdentity, onCl
     setIsSearching(true);
     notificationManager.show('Connecting to family invite rendezvous...', 'info');
     try {
-      await connectionManager.joinFamilyByInviteCode(cleanCode);
+      await connectionManager.joinFamilyByInviteCode(cleanCode, {
+        allowOverwriteActiveFamily,
+      });
       setIsSearching(false);
+      setPendingOverwriteCode(null);
       onClose();
     } catch (err) {
       setIsSearching(false);
+      if (
+        err instanceof ActiveVerifiedFamilyOverwriteError ||
+        (err &&
+          typeof err === 'object' &&
+          'code' in err &&
+          (err as { code?: string }).code === 'ACTIVE_FAMILY_EXISTS')
+      ) {
+        setPendingOverwriteCode(cleanCode);
+        return;
+      }
       notificationManager.show(
         err instanceof Error ? err.message : 'Family onboarding failed',
         'error'
@@ -96,6 +117,40 @@ export const AddMemberModal: React.FC<AddMemberModalProps> = ({ myIdentity, onCl
           Enter their invite code or share yours to establish an encrypted link.
         </p>
 
+        {/* Switch Active Family Confirmation Prompt (shown only if contacts remain) */}
+        {pendingOverwriteCode ? (
+          <div className="mb-6 p-4 rounded-2xl bg-black/30 coal-card border-2 border-amber-400/50 text-left space-y-3">
+            <h3 className="text-base font-bold text-amber-300">Switch Active Family?</h3>
+            <p className="text-xs opacity-85 leading-relaxed">
+              You are already connected to another family group. Joining{' '}
+              <span className="font-mono font-bold">{pendingOverwriteCode}</span> will switch
+              your device to the new family and replace your current family member list.
+            </p>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingOverwriteCode(null)}
+                disabled={isSearching}
+                className="flex-1 min-h-[44px] py-2.5 rounded-full text-sm font-bold border border-white/25 hover:bg-white/10 transition-colors"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAdd(true)}
+                disabled={isSearching}
+                className="flex-1 min-h-[44px] py-2.5 rounded-full text-sm font-bold shadow-lg transition-all btn-uniform"
+                style={{
+                  backgroundColor: 'var(--bubble-me-bg)',
+                  color: 'var(--bubble-me-text)',
+                }}
+              >
+                {isSearching ? 'Switching...' : 'Switch & Join'}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {/* Input Form */}
         <div className="space-y-3 mb-6">
           <div className="relative">
@@ -112,7 +167,7 @@ export const AddMemberModal: React.FC<AddMemberModalProps> = ({ myIdentity, onCl
           </div>
 
           <button
-            onClick={() => void handleAdd()}
+            onClick={() => void handleAdd(false)}
             disabled={inviteInput.trim().length < 4 || isSearching}
             className="w-full py-4 rounded-full text-base font-bold shadow-xl transition-all btn-uniform flex items-center justify-center gap-2"
             style={{

@@ -40,6 +40,203 @@ interface HomeScreenProps {
   onStartCall: (peer: FamilyMember, type: 'voice' | 'video') => void;
 }
 
+interface HomeMemberRowProps {
+  member: FamilyMember;
+  contactId: string;
+  presence: 'online' | 'away' | 'offline';
+  privateState: string;
+  unread: number;
+  isMuted: boolean;
+  isMenuOpen: boolean;
+  onOpenPrivateChat: (peer: FamilyMember) => void;
+  onStartCall: (peer: FamilyMember, type: 'voice' | 'video') => void;
+  onToggleMenu: (contactId: string) => void;
+  onCloseMenu: () => void;
+}
+
+const HomeMemberRow = React.memo<HomeMemberRowProps>(
+  ({
+    member,
+    contactId,
+    presence,
+    privateState,
+    unread,
+    isMuted,
+    isMenuOpen,
+    onOpenPrivateChat,
+    onStartCall,
+    onToggleMenu,
+    onCloseMenu,
+  }) => {
+    const isOnline = presence === 'online';
+    const isAway = presence === 'away';
+
+    return (
+      <li className="flex items-center justify-between p-4 hover:bg-white/5 transition-colors duration-150">
+        {/* Member Info */}
+        <div
+          onClick={() => onOpenPrivateChat(member)}
+          className="flex items-center gap-3.5 flex-1 min-w-0 cursor-pointer"
+        >
+          <div className="relative shrink-0">
+            <Avatar
+              name={member.firstName}
+              avatarDataUrl={member.avatarDataUrl}
+              className="w-12 h-12 text-lg bg-white/15 border-2 border-white/30"
+              alt={`${member.firstName} ${member.lastName}`}
+            />
+            <span
+              className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-black/40 ${
+                isOnline
+                  ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]'
+                  : isAway
+                  ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)]'
+                  : 'bg-stone-500'
+              }`}
+            />
+            {unread > 0 && (
+              <span className="absolute -top-1 -left-1 bg-red-500 text-white text-[10px] font-black rounded-full min-w-5 h-5 px-1 flex items-center justify-center border-2 border-black/40 shadow-lg animate-bounce">
+                {unread}
+              </span>
+            )}
+          </div>
+
+          <div className="min-w-0">
+            <p className="font-bold text-base truncate">
+              {member.firstName} {member.lastName}
+            </p>
+            <div className="flex items-center gap-2">
+              <span
+                className={`text-xs font-semibold ${
+                  isOnline
+                    ? 'text-emerald-400'
+                    : isAway
+                    ? 'text-amber-300'
+                    : 'opacity-60'
+                }`}
+              >
+                {isOnline ? 'Online' : isAway ? 'Away (Idle)' : 'Offline'}
+              </span>
+
+              {privateState === 'CONNECTED' && (
+                <span className="text-[10px] bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded-full font-bold">
+                  1:1 Direct
+                </span>
+              )}
+              {privateState === 'CONNECTING' && (
+                <span className="text-[10px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded-full font-bold">
+                  Connecting
+                </span>
+              )}
+
+              {isMuted && (
+                <span className="text-[10px] opacity-60 flex items-center gap-0.5">
+                  <VolumeX className="w-3 h-3" /> Muted
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Action Buttons */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* 1:1 Chat with Unread Badge */}
+          <div className="relative">
+            <button
+              onClick={() => onOpenPrivateChat(member)}
+              className="w-11 h-11 rounded-full btn-uniform text-inherit"
+              title="Private Chat"
+            >
+              <MessageSquare className="w-4 h-4" />
+            </button>
+            {unread > 0 && (
+              <span className="absolute -top-1 -right-1 bg-red-500 text-white text-[10px] font-black rounded-full min-w-4 h-4 px-1 flex items-center justify-center border border-black/40 shadow pointer-events-none">
+                {unread}
+              </span>
+            )}
+          </div>
+
+          {/* Voice Call */}
+          <button
+            onClick={() => onStartCall(member, 'voice')}
+            className="w-11 h-11 rounded-full btn-uniform text-inherit"
+            title="Voice Call"
+          >
+            <Phone className="w-4 h-4" />
+          </button>
+
+          {/* Video Call */}
+          <button
+            onClick={() => onStartCall(member, 'video')}
+            className="w-11 h-11 rounded-full btn-uniform text-inherit"
+            title="Video Call"
+          >
+            <Video className="w-4 h-4" />
+          </button>
+
+          {/* Dropdown Options */}
+          <div className="relative">
+            <button
+              onClick={() => onToggleMenu(contactId)}
+              className="w-11 h-11 rounded-full flex items-center justify-center hover:bg-white/10 opacity-70 hover:opacity-100 transition-opacity"
+              aria-label={`More options for ${member.firstName}`}
+            >
+              <MoreVertical className="w-4 h-4" />
+            </button>
+
+            {isMenuOpen && (
+              <div className="absolute right-0 top-12 bg-stone-900 text-stone-100 rounded-2xl shadow-2xl border border-stone-700 w-44 overflow-hidden z-30 py-1">
+                <button
+                  onClick={() => {
+                    connectionManager.muteMember(contactId);
+                    onCloseMenu();
+                    notificationManager.show(
+                      isMuted ? 'Unmuted member' : 'Muted member',
+                      'info'
+                    );
+                  }}
+                  className="w-full px-4 py-2.5 text-left text-sm flex items-center gap-2 hover:bg-stone-800"
+                >
+                  {isMuted ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+                  {isMuted ? 'Unmute' : 'Mute'}
+                </button>
+
+                <button
+                  onClick={() => {
+                    if (confirm(`Remove ${member.firstName} from family registry?`)) {
+                      connectionManager.removeMember(contactId);
+                      onCloseMenu();
+                      notificationManager.show('Member removed', 'info');
+                    }
+                  }}
+                  className="w-full px-4 py-2.5 text-left text-sm flex items-center gap-2 text-red-400 hover:bg-stone-800"
+                >
+                  <UserX className="w-4 h-4" />
+                  Remove
+                </button>
+
+                <button
+                  onClick={() => {
+                    if (confirm(`Block ${member.firstName}?`)) {
+                      connectionManager.blockMember(contactId);
+                      onCloseMenu();
+                      notificationManager.show('Member blocked', 'error');
+                    }
+                  }}
+                  className="w-full px-4 py-2.5 text-left text-sm flex items-center gap-2 text-red-400 font-semibold hover:bg-stone-800"
+                >
+                  <Ban className="w-4 h-4" />
+                  Block
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </li>
+    );
+  }
+);
+
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   myIdentity,
   familyMembers,
@@ -115,8 +312,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     >
       {/* Top Header */}
       <header
-        className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center px-4 py-3 border-b border-white/15 sticky top-0 z-20 backdrop-blur-md"
-        style={{ backgroundColor: 'rgba(var(--bg-color), 0.85)' }}
+        className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center px-4 py-3 border-b border-white/15 sticky top-0 z-20"
+        style={{ backgroundColor: 'var(--bg-color)' }}
       >
         <div className="min-w-0" />
 
@@ -239,179 +436,23 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               <ul className="divide-y divide-white/15">
                 {activeMembers.map((member) => {
                   const contactId = member.memberId || member.identityHash;
-                  const presence = connectionManager.getPresence(contactId);
-                  const isOnline = presence === 'online';
-                  const isAway = presence === 'away';
-                  const privateState = connectionManager.getPrivateChannelState(contactId);
-                  const unread = connectionManager.getUnreadCount(contactId);
-                  const isMuted = connectionManager.isMuted(contactId);
-
                   return (
-                    <li
+                    <HomeMemberRow
                       key={contactId}
-                      className="flex items-center justify-between p-4 hover:bg-white/5 transition-colors"
-                    >
-                      {/* Member Info */}
-                      <div
-                        onClick={() => onOpenPrivateChat(member)}
-                        className="flex items-center gap-3.5 flex-1 min-w-0 cursor-pointer"
-                      >
-                        <div className="relative shrink-0">
-                          <Avatar
-                            name={member.firstName}
-                            avatarDataUrl={member.avatarDataUrl}
-                            className="w-12 h-12 text-lg bg-white/15 border-2 border-white/30"
-                            alt={`${member.firstName} ${member.lastName}`}
-                          />
-                          <span
-                            className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-black/40 ${
-                              isOnline
-                                ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.8)]'
-                                : isAway
-                                ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.8)]'
-                                : 'bg-stone-500'
-                            }`}
-                          />
-                          {unread > 0 && (
-                            <span className="absolute -top-1 -left-1 bg-red-500 text-white text-[10px] font-black rounded-full min-w-5 h-5 px-1 flex items-center justify-center border-2 border-black/40 shadow-lg animate-bounce">
-                              {unread}
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="min-w-0">
-                          <p className="font-bold text-base truncate">
-                            {member.firstName} {member.lastName}
-                          </p>
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`text-xs font-semibold ${
-                                isOnline
-                                  ? 'text-emerald-400'
-                                  : isAway
-                                  ? 'text-amber-300'
-                                  : 'opacity-60'
-                              }`}
-                            >
-                              {isOnline ? 'Online' : isAway ? 'Away (Idle)' : 'Offline'}
-                            </span>
-
-                            {privateState === 'CONNECTED' && (
-                              <span className="text-[10px] bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded-full font-bold">
-                                1:1 Direct
-                              </span>
-                            )}
-                            {privateState === 'CONNECTING' && (
-                              <span className="text-[10px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded-full font-bold">
-                                Connecting
-                              </span>
-                            )}
-
-                            {isMuted && (
-                              <span className="text-[10px] opacity-60 flex items-center gap-0.5">
-                                <VolumeX className="w-3 h-3" /> Muted
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Action Buttons */}
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {/* 1:1 Chat with Unread Badge */}
-                        <div className="relative">
-                          <button
-                            onClick={() => onOpenPrivateChat(member)}
-                            className="w-10 h-10 rounded-full btn-uniform text-inherit"
-                            title="Private Chat"
-                          >
-                            <MessageSquare className="w-4 h-4" />
-                          </button>
-                          {unread > 0 && (
-                            <span className="absolute -top-1 -right-1 bg-red-500 text-white text-[10px] font-black rounded-full min-w-4 h-4 px-1 flex items-center justify-center border border-black/40 shadow pointer-events-none">
-                              {unread}
-                            </span>
-                          )}
-                        </div>
-
-                        {/* Voice Call */}
-                        <button
-                          onClick={() => onStartCall(member, 'voice')}
-                          className="w-10 h-10 rounded-full btn-uniform text-inherit"
-                          title="Voice Call"
-                        >
-                          <Phone className="w-4 h-4" />
-                        </button>
-
-                        {/* Video Call */}
-                        <button
-                          onClick={() => onStartCall(member, 'video')}
-                          className="w-10 h-10 rounded-full btn-uniform text-inherit"
-                          title="Video Call"
-                        >
-                          <Video className="w-4 h-4" />
-                        </button>
-
-                        {/* Dropdown Options */}
-                        <div className="relative">
-                          <button
-                            onClick={() =>
-                              setMenuOpenId(menuOpenId === member.identityHash ? null : member.identityHash)
-                            }
-                            className="w-9 h-9 rounded-full flex items-center justify-center hover:bg-white/10 opacity-70 hover:opacity-100 transition-opacity"
-                          >
-                            <MoreVertical className="w-4 h-4" />
-                          </button>
-
-                          {menuOpenId === member.identityHash && (
-                            <div className="absolute right-0 top-11 bg-stone-900 text-stone-100 rounded-2xl shadow-2xl border border-stone-700 w-44 overflow-hidden z-30 py-1">
-                              <button
-                                onClick={() => {
-                                  connectionManager.muteMember(member.identityHash);
-                                  setMenuOpenId(null);
-                                  notificationManager.show(
-                                    isMuted ? 'Unmuted member' : 'Muted member',
-                                    'info'
-                                  );
-                                }}
-                                className="w-full px-4 py-2.5 text-left text-sm flex items-center gap-2 hover:bg-stone-800"
-                              >
-                                {isMuted ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-                                {isMuted ? 'Unmute' : 'Mute'}
-                              </button>
-
-                              <button
-                                onClick={() => {
-                                  if (confirm(`Remove ${member.firstName} from family registry?`)) {
-                                    connectionManager.removeMember(member.identityHash);
-                                    setMenuOpenId(null);
-                                    notificationManager.show('Member removed', 'info');
-                                  }
-                                }}
-                                className="w-full px-4 py-2.5 text-left text-sm flex items-center gap-2 text-red-400 hover:bg-stone-800"
-                              >
-                                <UserX className="w-4 h-4" />
-                                Remove
-                              </button>
-
-                              <button
-                                onClick={() => {
-                                  if (confirm(`Block ${member.firstName}?`)) {
-                                    connectionManager.blockMember(member.identityHash);
-                                    setMenuOpenId(null);
-                                    notificationManager.show('Member blocked', 'error');
-                                  }
-                                }}
-                                className="w-full px-4 py-2.5 text-left text-sm flex items-center gap-2 text-red-400 font-semibold hover:bg-stone-800"
-                              >
-                                <Ban className="w-4 h-4" />
-                                Block
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </li>
+                      member={member}
+                      contactId={contactId}
+                      presence={connectionManager.getPresence(contactId)}
+                      privateState={connectionManager.getPrivateChannelState(contactId)}
+                      unread={connectionManager.getUnreadCount(contactId)}
+                      isMuted={connectionManager.isMuted(contactId)}
+                      isMenuOpen={menuOpenId === contactId}
+                      onOpenPrivateChat={onOpenPrivateChat}
+                      onStartCall={onStartCall}
+                      onToggleMenu={(id) =>
+                        setMenuOpenId((prev) => (prev === id ? null : id))
+                      }
+                      onCloseMenu={() => setMenuOpenId(null)}
+                    />
                   );
                 })}
               </ul>
@@ -642,7 +683,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               </div>
 
               <div className="pt-2 border-t border-white/10 flex items-center justify-between text-[11px] opacity-70">
-                <span>Local Database: IndexedDB (v3)</span>
+                <span>Local Database: IndexedDB (v4)</span>
                 <span className="text-emerald-400 font-bold">Offline Contacts &amp; Outbox Ready</span>
               </div>
             </motion.div>

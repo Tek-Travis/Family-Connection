@@ -20,6 +20,7 @@ import {
 import {
   ChitchatterFamilyBridge,
   ActiveCallSession,
+  ActiveVerifiedFamilyOverwriteError,
 } from '../chitchatterFamilyBridge.ts';
 import { formatInviteInputWithStage2Rules } from '../familyProtocol.ts';
 import { ChatMessage, RosterSnapshot, UserIdentity } from '../../types.ts';
@@ -976,6 +977,209 @@ describe('Stage 3 Part A — Chitchatter Web Bridge, Identity Binding, Onboardin
     });
     expect(aliceSentProfileFrames).toBe(2);
 
+    await bob.destroy();
+    await alice.destroy();
+  }, 20_000);
+
+  it('resets active family after deleting last contact so new 20-digit invite auto-joins, while populated family requires explicit switch confirmation', async () => {
+    const hub = new InMemoryRoomHub();
+    const aliceStorage = new StorageManager({ idbFactory: makeIdb() });
+    const bobStorage = new StorageManager({ idbFactory: makeIdb() });
+    const carolStorage = new StorageManager({ idbFactory: makeIdb() });
+
+    const aliceId = await createNewIdentity('Alice', 'Miller');
+    const bobId = await createNewIdentity('Bob', 'Miller');
+    const carolId = await createNewIdentity('Carol', 'Miller');
+
+    const alice = new ChitchatterFamilyBridge({
+      storageManager: aliceStorage,
+      transportFactory: hub.createFactory('alice'),
+      disableFileTransfer: true,
+    });
+    const bob = new ChitchatterFamilyBridge({
+      storageManager: bobStorage,
+      transportFactory: hub.createFactory('bob'),
+      disableFileTransfer: true,
+      autoListenInvite: false,
+    });
+    const carol = new ChitchatterFamilyBridge({
+      storageManager: carolStorage,
+      transportFactory: hub.createFactory('carol'),
+      disableFileTransfer: true,
+    });
+
+    await alice.init(aliceId);
+    await bob.init(bobId);
+    await carol.init(carolId);
+
+    // 1. Bob joins Alice's family (Bob now has Alice in contacts)
+    await bob.joinFamilyByInviteCode(aliceId.inviteCode);
+    expect(bob.hasOtherFamilyMembers()).toBe(true);
+    expect(bob.getActiveFamily()?.isUnusedDefault).toBe(false);
+
+    // 2. While Alice is still in Bob's list, joining Carol's invite throws ActiveVerifiedFamilyOverwriteError
+    await expect(
+      bob.joinFamilyByInviteCode(carolId.inviteCode)
+    ).rejects.toBeInstanceOf(ActiveVerifiedFamilyOverwriteError);
+
+    // 3. Delete Bob's only contact (Alice) -> resets active family to isUnusedDefault: true
+    await bob.removeMember(aliceId.memberId!);
+    expect(bob.hasOtherFamilyMembers()).toBe(false);
+    expect(bob.getActiveFamily()?.isUnusedDefault).toBe(true);
+
+    // 4. Bob can now join Carol's new 20-digit invite automatically with zero error
+    const joinedCarol = await bob.joinFamilyByInviteCode(carolId.inviteCode);
+    expect(joinedCarol.familyId).toBe(carol.getActiveFamily()!.familyId);
+    expect(bob.hasOtherFamilyMembers()).toBe(true);
+
+    // 5. Simulate legacy pre-fix state: empty contacts list with stale isUnusedDefault: false still auto-allows
+    await bobStorage.removeContact(carolId.memberId!);
+    await bobStorage.removeContact(carolId.identityHash);
+    await bob.destroy();
+    const bobLegacyReinit = new ChitchatterFamilyBridge({
+      storageManager: bobStorage,
+      transportFactory: hub.createFactory('bob-legacy-empty'),
+      disableFileTransfer: true,
+      autoListenInvite: false,
+    });
+    await bobLegacyReinit.init(bobId);
+    expect(bobLegacyReinit.hasOtherFamilyMembers()).toBe(false);
+    expect(bobLegacyReinit.getActiveFamily()?.isUnusedDefault).toBe(false);
+    const rejoinedAlice = await bobLegacyReinit.joinFamilyByInviteCode(aliceId.inviteCode);
+    expect(rejoinedAlice.familyId).toBe(alice.getActiveFamily()!.familyId);
+    expect(bobLegacyReinit.hasOtherFamilyMembers()).toBe(true);
+
+    // Explicitly test allowOverwriteActiveFamily: true when populated
+    const staleFam = bobLegacyReinit.getActiveFamily()!;
+    const switchedToCarol = await bobLegacyReinit.joinFamilyByInviteCode(carolId.inviteCode, {
+      allowOverwriteActiveFamily: true,
+    });
+    expect(switchedToCarol.familyId).toBe(carol.getActiveFamily()!.familyId);
+    expect(switchedToCarol.familyId).not.toBe(staleFam.familyId);
+
+    await bobLegacyReinit.destroy();
+    await carol.destroy();
+    await alice.destroy();
+  }, 20_000);
+
+  it('transfers E2EE chunked image & file attachments into recipient IndexedDB mediaBlobs and flips call camera tracks', async () => {
+    const hub = new InMemoryRoomHub();
+    const aliceStorage = new StorageManager({ idbFactory: makeIdb() });
+    const bobStorage = new StorageManager({ idbFactory: makeIdb() });
+
+    const aliceId = await createNewIdentity('Alice', 'Miller');
+    const bobId = await createNewIdentity('Bob', 'Miller');
+
+    const alice = new ChitchatterFamilyBridge({
+      storageManager: aliceStorage,
+      transportFactory: hub.createFactory('alice-att'),
+      disableFileTransfer: true,
+    });
+    const bob = new ChitchatterFamilyBridge({
+      storageManager: bobStorage,
+      transportFactory: hub.createFactory('bob-att'),
+      disableFileTransfer: true,
+      autoListenInvite: false,
+    });
+
+    await alice.init(aliceId);
+    await bob.init(bobId);
+    await bob.joinFamilyByInviteCode(aliceId.inviteCode);
+
+    // 1. Group encrypted image transfer
+    const bobGroupMsgs: ChatMessage[] = [];
+    bob.addEventListener('group_message_received', (e) => {
+      bobGroupMsgs.push((e as CustomEvent<ChatMessage>).detail);
+    });
+
+    const imageBytes = new Uint8Array(70_000);
+    for (let i = 0; i < imageBytes.length; i += 1) {
+      imageBytes[i] = (i * 31) % 251;
+    }
+    const fakePhoto = new File([imageBytes], 'dinner.jpg', { type: 'image/jpeg' });
+
+    const sentGroupAtt = await alice.sendGroupAttachment(
+      'global',
+      fakePhoto,
+      { thumbnailDataUrl: 'data:image/jpeg;base64,/9j/4AAQ' }
+    );
+    expect(sentGroupAtt.mediaType).toBe('image');
+    expect(sentGroupAtt.attachmentId).toBeTruthy();
+
+    await vi.waitFor(async () => {
+      const stored = await bobStorage.getMediaBlob(sentGroupAtt.attachmentId!);
+      expect(stored).not.toBeNull();
+      expect(stored!.fileSize).toBe(imageBytes.length);
+      const receivedBytes = new Uint8Array(await stored!.blob.arrayBuffer());
+      expect(receivedBytes[0]).toBe(imageBytes[0]);
+      expect(receivedBytes[69_999]).toBe(imageBytes[69_999]);
+    }, { timeout: 10_000 });
+
+    // 2. Private 1:1 encrypted document transfer
+    const fileBytes = new Uint8Array([10, 20, 30, 40, 50, 60, 70, 80]);
+    const fakePdf = new File([fileBytes], 'recipe.pdf', { type: 'application/pdf' });
+    const sentDmAtt = await bob.sendDirectAttachment(aliceId.memberId!, fakePdf);
+
+    await vi.waitFor(async () => {
+      const stored = await aliceStorage.getMediaBlob(sentDmAtt.attachmentId!);
+      expect(stored).not.toBeNull();
+      expect(stored!.fileName).toBe('recipe.pdf');
+      expect(stored!.mimeType).toBe('application/pdf');
+      expect(new Uint8Array(await stored!.blob.arrayBuffer())).toEqual(fileBytes);
+    }, { timeout: 10_000 });
+
+    // 3. Camera flip swaps active video track via transport.replaceTrack & navigator.mediaDevices
+    const oldVideoStop = vi.fn();
+    const oldVideoTrack = { kind: 'video', enabled: true, stop: oldVideoStop } as unknown as MediaStreamTrack;
+    const audioTrack = { kind: 'audio', enabled: true, stop: vi.fn() } as unknown as MediaStreamTrack;
+    const rearVideoTrack = { kind: 'video', enabled: true, stop: vi.fn() } as unknown as MediaStreamTrack;
+
+    let activeVideoTrack = oldVideoTrack;
+    const localStream = {
+      getTracks: () => [audioTrack, activeVideoTrack],
+      getAudioTracks: () => [audioTrack],
+      getVideoTracks: () => [activeVideoTrack],
+      removeTrack: vi.fn((t: MediaStreamTrack) => {
+        if (t === activeVideoTrack) activeVideoTrack = rearVideoTrack;
+      }),
+      addTrack: vi.fn((t: MediaStreamTrack) => {
+        activeVideoTrack = t;
+      }),
+    } as unknown as MediaStream;
+
+    const getUserMediaMock = vi.fn().mockResolvedValue({
+      getVideoTracks: () => [rearVideoTrack],
+      getTracks: () => [rearVideoTrack],
+    });
+    vi.stubGlobal('navigator', {
+      mediaDevices: {
+        getUserMedia: getUserMediaMock,
+        enumerateDevices: vi.fn().mockResolvedValue([]),
+      },
+    });
+
+    const bobIncoming: ActiveCallSession[] = [];
+    bob.onIncomingCall((c) => bobIncoming.push(c));
+
+    await alice.startCall(bobId.memberId!, 'video', localStream);
+    await vi.waitFor(() => expect(bobIncoming).toHaveLength(1));
+    await bob.acceptCall(bobIncoming[0].callId, {
+      getTracks: () => [{ kind: 'audio', enabled: true, stop: vi.fn() }],
+      getAudioTracks: () => [{ kind: 'audio', enabled: true, stop: vi.fn() }],
+      getVideoTracks: () => [],
+    } as unknown as MediaStream);
+
+    await vi.waitFor(() => expect(alice.getActiveCall()?.state).toBe('connected'));
+
+    const nextFacing = await alice.switchCamera();
+    expect(nextFacing).toBe('environment');
+    expect(getUserMediaMock).toHaveBeenCalledWith({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false,
+    });
+    expect(oldVideoStop).toHaveBeenCalled();
+
+    await alice.endCall();
     await bob.destroy();
     await alice.destroy();
   }, 20_000);

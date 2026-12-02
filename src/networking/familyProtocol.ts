@@ -10,6 +10,7 @@ import {
   FamilyGroupConfig,
   FamilyMember,
   InviteAuthorizationCert,
+  MAX_MEDIA_FILE_BYTES,
   PeerSessionBinding,
   RosterSnapshot,
   UserIdentity,
@@ -597,6 +598,7 @@ export async function encryptGroupEnvelope(params: {
       mediaMimeType: message.mediaMimeType,
       fileName: message.fileName,
       fileSize: message.fileSize,
+      attachmentId: message.attachmentId,
     })
   );
   const boxed = nacl.secretbox(plaintext, nonce, key);
@@ -693,6 +695,7 @@ export async function decryptGroupEnvelope(params: {
     mediaMimeType: body.mediaMimeType,
     fileName: body.fileName,
     fileSize: body.fileSize,
+    attachmentId: body.attachmentId,
   };
 }
 
@@ -718,6 +721,7 @@ export function signDirectEnvelope(params: {
     mediaMimeType: message.mediaMimeType,
     fileName: message.fileName,
     fileSize: message.fileSize,
+    attachmentId: message.attachmentId,
   });
   const encrypted: EncryptedPayload = encryptE2EE(
     inner,
@@ -815,6 +819,7 @@ export function verifyAndDecryptDirectEnvelope(params: {
     mediaMimeType: body.mediaMimeType,
     fileName: body.fileName,
     fileSize: body.fileSize,
+    attachmentId: body.attachmentId,
   };
 }
 
@@ -1285,3 +1290,438 @@ export function verifyProfileAckFrame(params: {
     senderSession.deviceSignPublicKey
   );
 }
+
+// --- Encrypted Chunked Media / File Transfer (up to 250 MB) ---
+
+export interface MediaChunkWire {
+  v: 1;
+  type: 'media_chunk';
+  familyId: string;
+  chatScope: 'group' | 'direct';
+  messageId: string;
+  attachmentId: string;
+  senderMemberId: string;
+  senderDeviceKeyId: string;
+  recipientMemberId?: string;
+  mimeType: string;
+  fileName: string;
+  totalSize: number;
+  chunkIndex: number;
+  totalChunks: number;
+  nonce: string;
+  ciphertextHash: string;
+  ciphertextBytes: Uint8Array;
+  signature: string;
+}
+
+export interface MediaChunkRequestWire {
+  v: 1;
+  type: 'media_req';
+  familyId: string;
+  chatScope: 'group' | 'direct';
+  messageId: string;
+  attachmentId: string;
+  requesterMemberId: string;
+  requesterDeviceKeyId: string;
+  targetMemberId?: string;
+  timestamp: number;
+  signature: string;
+}
+
+function canonicalMediaChunkPayload(
+  frame: Omit<MediaChunkWire, 'signature' | 'ciphertextBytes'>
+): string {
+  return JSON.stringify({
+    v: 1,
+    type: 'media_chunk',
+    familyId: frame.familyId,
+    chatScope: frame.chatScope,
+    messageId: frame.messageId,
+    attachmentId: frame.attachmentId,
+    senderMemberId: frame.senderMemberId,
+    senderDeviceKeyId: frame.senderDeviceKeyId,
+    recipientMemberId: frame.recipientMemberId ?? null,
+    mimeType: frame.mimeType,
+    fileName: frame.fileName,
+    totalSize: frame.totalSize,
+    chunkIndex: frame.chunkIndex,
+    totalChunks: frame.totalChunks,
+    nonce: frame.nonce,
+    ciphertextHash: frame.ciphertextHash,
+  });
+}
+
+function canonicalMediaRequestPayload(
+  frame: Omit<MediaChunkRequestWire, 'signature'>
+): string {
+  return JSON.stringify({
+    v: 1,
+    type: 'media_req',
+    familyId: frame.familyId,
+    chatScope: frame.chatScope,
+    messageId: frame.messageId,
+    attachmentId: frame.attachmentId,
+    requesterMemberId: frame.requesterMemberId,
+    requesterDeviceKeyId: frame.requesterDeviceKeyId,
+    targetMemberId: frame.targetMemberId ?? null,
+    timestamp: frame.timestamp,
+  });
+}
+
+export async function sealGroupMediaChunk(params: {
+  familyConfig: FamilyGroupConfig;
+  identity: UserIdentity;
+  messageId: string;
+  attachmentId: string;
+  mimeType: string;
+  fileName: string;
+  totalSize: number;
+  chunkIndex: number;
+  totalChunks: number;
+  chunkBytes: Uint8Array;
+}): Promise<MediaChunkWire> {
+  const {
+    familyConfig,
+    identity,
+    messageId,
+    attachmentId,
+    mimeType,
+    fileName,
+    totalSize,
+    chunkIndex,
+    totalChunks,
+    chunkBytes,
+  } = params;
+  const senderMemberId = identity.memberId || identity.identityHash;
+  if (!identity.deviceKeyId || !identity.deviceSignSecretKey) {
+    throw new Error('Per-device signing credential required for group media chunk');
+  }
+  const key = await deriveGroupSecretBoxKey(
+    familyConfig.groupSecretKey,
+    familyConfig.familyId
+  );
+  const nonce = nacl.randomBytes(nacl.secretbox.nonceLength);
+  const ciphertextBytes = nacl.secretbox(chunkBytes, nonce, key);
+  const nonceB64 = uint8ArrayToBase64(nonce);
+  const ciphertextHash = await sha256Hex(ciphertextBytes);
+
+  const unsignedHeader: Omit<MediaChunkWire, 'signature' | 'ciphertextBytes'> = {
+    v: 1,
+    type: 'media_chunk',
+    familyId: familyConfig.familyId,
+    chatScope: 'group',
+    messageId,
+    attachmentId,
+    senderMemberId,
+    senderDeviceKeyId: identity.deviceKeyId,
+    mimeType,
+    fileName,
+    totalSize,
+    chunkIndex,
+    totalChunks,
+    nonce: nonceB64,
+    ciphertextHash,
+  };
+
+  return {
+    ...unsignedHeader,
+    ciphertextBytes,
+    signature: signDetachedString(
+      canonicalMediaChunkPayload(unsignedHeader),
+      identity.deviceSignSecretKey
+    ),
+  };
+}
+
+function normalizeChunkBytes(val: unknown): Uint8Array | null {
+  if (val instanceof Uint8Array) return val;
+  if (val instanceof ArrayBuffer) return new Uint8Array(val);
+  if (ArrayBuffer.isView(val)) {
+    return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+  }
+  return null;
+}
+
+export async function openGroupMediaChunk(params: {
+  frame: MediaChunkWire;
+  familyConfig: FamilyGroupConfig;
+  senderSession: VerifiedPeerSession;
+}): Promise<Uint8Array | null> {
+  const { frame, familyConfig, senderSession } = params;
+  const ciphertextBytes = normalizeChunkBytes(frame?.ciphertextBytes);
+  if (
+    !frame ||
+    frame.v !== 1 ||
+    frame.type !== 'media_chunk' ||
+    frame.chatScope !== 'group' ||
+    frame.familyId !== familyConfig.familyId ||
+    frame.senderMemberId !== senderSession.memberId ||
+    frame.senderDeviceKeyId !== senderSession.deviceKeyId ||
+    !Number.isInteger(frame.totalChunks) ||
+    frame.totalChunks <= 0 ||
+    !Number.isInteger(frame.chunkIndex) ||
+    frame.chunkIndex < 0 ||
+    frame.chunkIndex >= frame.totalChunks ||
+    !Number.isFinite(frame.totalSize) ||
+    frame.totalSize <= 0 ||
+    frame.totalSize > MAX_MEDIA_FILE_BYTES ||
+    !ciphertextBytes
+  ) {
+    return null;
+  }
+
+  const ciphertextHash = await sha256Hex(ciphertextBytes);
+  if (ciphertextHash !== frame.ciphertextHash) {
+    return null;
+  }
+
+  const header: Omit<MediaChunkWire, 'signature' | 'ciphertextBytes'> = {
+    v: frame.v,
+    type: frame.type,
+    familyId: frame.familyId,
+    chatScope: frame.chatScope,
+    messageId: frame.messageId,
+    attachmentId: frame.attachmentId,
+    senderMemberId: frame.senderMemberId,
+    senderDeviceKeyId: frame.senderDeviceKeyId,
+    recipientMemberId: frame.recipientMemberId,
+    mimeType: frame.mimeType,
+    fileName: frame.fileName,
+    totalSize: frame.totalSize,
+    chunkIndex: frame.chunkIndex,
+    totalChunks: frame.totalChunks,
+    nonce: frame.nonce,
+    ciphertextHash: frame.ciphertextHash,
+  };
+  if (
+    !verifyDetachedString(
+      canonicalMediaChunkPayload(header),
+      frame.signature,
+      senderSession.deviceSignPublicKey
+    )
+  ) {
+    return null;
+  }
+
+  const key = await deriveGroupSecretBoxKey(
+    familyConfig.groupSecretKey,
+    familyConfig.familyId
+  );
+  const opened = nacl.secretbox.open(
+    ciphertextBytes,
+    base64ToUint8Array(frame.nonce),
+    key
+  );
+  return opened ?? null;
+}
+
+export async function sealDirectMediaChunk(params: {
+  familyId: string;
+  senderIdentity: UserIdentity;
+  recipientSession: VerifiedPeerSession;
+  messageId: string;
+  attachmentId: string;
+  mimeType: string;
+  fileName: string;
+  totalSize: number;
+  chunkIndex: number;
+  totalChunks: number;
+  chunkBytes: Uint8Array;
+}): Promise<MediaChunkWire> {
+  const {
+    familyId,
+    senderIdentity,
+    recipientSession,
+    messageId,
+    attachmentId,
+    mimeType,
+    fileName,
+    totalSize,
+    chunkIndex,
+    totalChunks,
+    chunkBytes,
+  } = params;
+  const senderMemberId =
+    senderIdentity.memberId || senderIdentity.identityHash;
+  if (!senderIdentity.deviceKeyId || !senderIdentity.deviceSignSecretKey) {
+    throw new Error('Sender per-device signing credential missing');
+  }
+  const nonce = nacl.randomBytes(nacl.box.nonceLength);
+  const ciphertextBytes = nacl.box(
+    chunkBytes,
+    nonce,
+    base64ToUint8Array(recipientSession.boxPublicKey),
+    base64ToUint8Array(senderIdentity.secretKey)
+  );
+  const nonceB64 = uint8ArrayToBase64(nonce);
+  const ciphertextHash = await sha256Hex(ciphertextBytes);
+
+  const unsignedHeader: Omit<MediaChunkWire, 'signature' | 'ciphertextBytes'> = {
+    v: 1,
+    type: 'media_chunk',
+    familyId,
+    chatScope: 'direct',
+    messageId,
+    attachmentId,
+    senderMemberId,
+    senderDeviceKeyId: senderIdentity.deviceKeyId,
+    recipientMemberId: recipientSession.memberId,
+    mimeType,
+    fileName,
+    totalSize,
+    chunkIndex,
+    totalChunks,
+    nonce: nonceB64,
+    ciphertextHash,
+  };
+
+  return {
+    ...unsignedHeader,
+    ciphertextBytes,
+    signature: signDetachedString(
+      canonicalMediaChunkPayload(unsignedHeader),
+      senderIdentity.deviceSignSecretKey
+    ),
+  };
+}
+
+export async function openDirectMediaChunk(params: {
+  frame: MediaChunkWire;
+  expectedFamilyId: string;
+  recipientIdentity: UserIdentity;
+  senderSession: VerifiedPeerSession;
+}): Promise<Uint8Array | null> {
+  const { frame, expectedFamilyId, recipientIdentity, senderSession } = params;
+  const selfMemberId =
+    recipientIdentity.memberId || recipientIdentity.identityHash;
+  const ciphertextBytes = normalizeChunkBytes(frame?.ciphertextBytes);
+  if (
+    !frame ||
+    frame.v !== 1 ||
+    frame.type !== 'media_chunk' ||
+    frame.chatScope !== 'direct' ||
+    frame.familyId !== expectedFamilyId ||
+    frame.recipientMemberId !== selfMemberId ||
+    frame.senderMemberId !== senderSession.memberId ||
+    frame.senderDeviceKeyId !== senderSession.deviceKeyId ||
+    !Number.isInteger(frame.totalChunks) ||
+    frame.totalChunks <= 0 ||
+    !Number.isInteger(frame.chunkIndex) ||
+    frame.chunkIndex < 0 ||
+    frame.chunkIndex >= frame.totalChunks ||
+    !Number.isFinite(frame.totalSize) ||
+    frame.totalSize <= 0 ||
+    frame.totalSize > MAX_MEDIA_FILE_BYTES ||
+    !ciphertextBytes
+  ) {
+    return null;
+  }
+
+  const ciphertextHash = await sha256Hex(ciphertextBytes);
+  if (ciphertextHash !== frame.ciphertextHash) {
+    return null;
+  }
+
+  const header: Omit<MediaChunkWire, 'signature' | 'ciphertextBytes'> = {
+    v: frame.v,
+    type: frame.type,
+    familyId: frame.familyId,
+    chatScope: frame.chatScope,
+    messageId: frame.messageId,
+    attachmentId: frame.attachmentId,
+    senderMemberId: frame.senderMemberId,
+    senderDeviceKeyId: frame.senderDeviceKeyId,
+    recipientMemberId: frame.recipientMemberId,
+    mimeType: frame.mimeType,
+    fileName: frame.fileName,
+    totalSize: frame.totalSize,
+    chunkIndex: frame.chunkIndex,
+    totalChunks: frame.totalChunks,
+    nonce: frame.nonce,
+    ciphertextHash: frame.ciphertextHash,
+  };
+  if (
+    !verifyDetachedString(
+      canonicalMediaChunkPayload(header),
+      frame.signature,
+      senderSession.deviceSignPublicKey
+    )
+  ) {
+    return null;
+  }
+
+  const opened = nacl.box.open(
+    ciphertextBytes,
+    base64ToUint8Array(frame.nonce),
+    base64ToUint8Array(senderSession.boxPublicKey),
+    base64ToUint8Array(recipientIdentity.secretKey)
+  );
+  return opened ?? null;
+}
+
+export function signMediaChunkRequest(params: {
+  familyId: string;
+  chatScope: 'group' | 'direct';
+  messageId: string;
+  attachmentId: string;
+  identity: UserIdentity;
+  targetMemberId?: string;
+}): MediaChunkRequestWire {
+  const {
+    familyId,
+    chatScope,
+    messageId,
+    attachmentId,
+    identity,
+    targetMemberId,
+  } = params;
+  const requesterMemberId = identity.memberId || identity.identityHash;
+  if (!identity.deviceKeyId || !identity.deviceSignSecretKey) {
+    throw new Error('Requester per-device signing credential missing');
+  }
+  const unsigned: Omit<MediaChunkRequestWire, 'signature'> = {
+    v: 1,
+    type: 'media_req',
+    familyId,
+    chatScope,
+    messageId,
+    attachmentId,
+    requesterMemberId,
+    requesterDeviceKeyId: identity.deviceKeyId,
+    targetMemberId,
+    timestamp: Date.now(),
+  };
+  return {
+    ...unsigned,
+    signature: signDetachedString(
+      canonicalMediaRequestPayload(unsigned),
+      identity.deviceSignSecretKey
+    ),
+  };
+}
+
+export function verifyMediaChunkRequest(params: {
+  frame: MediaChunkRequestWire;
+  expectedFamilyId: string;
+  senderSession: VerifiedPeerSession;
+}): boolean {
+  const { frame, expectedFamilyId, senderSession } = params;
+  if (
+    !frame ||
+    frame.v !== 1 ||
+    frame.type !== 'media_req' ||
+    frame.familyId !== expectedFamilyId ||
+    !frame.attachmentId ||
+    !frame.messageId ||
+    frame.requesterMemberId !== senderSession.memberId ||
+    frame.requesterDeviceKeyId !== senderSession.deviceKeyId
+  ) {
+    return false;
+  }
+  return verifyDetachedString(
+    canonicalMediaRequestPayload(frame),
+    frame.signature,
+    senderSession.deviceSignPublicKey
+  );
+}
+
